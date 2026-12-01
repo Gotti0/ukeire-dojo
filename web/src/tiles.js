@@ -4,9 +4,9 @@ const HONOR_NAMES = { E: "동", S: "남", W: "서", N: "북", P: "백", F: "발"
 const SUITS = { m: "만", p: "통", s: "삭" };
 
 export function tileImage(code) {
-  if (HONOR_FILES[code]) return `/tiles/${HONOR_FILES[code]}.png`;
-  if (code.endsWith("r")) return `/tiles/0${code[1]}.png`;
-  return `/tiles/${code}.png`;
+  if (HONOR_FILES[code]) return `/tiles/${HONOR_FILES[code]}.webp`;
+  if (code.endsWith("r")) return `/tiles/0${code[1]}.webp`;
+  return `/tiles/${code}.webp`;
 }
 
 export function tileName(code) {

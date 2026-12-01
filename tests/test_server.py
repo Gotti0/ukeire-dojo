@@ -239,6 +239,14 @@ def test_static_cannot_escape_root(server):
     assert b"secret" not in body
 
 
+def test_webp_tiles_have_image_content_type(server, tmp_path):
+    tiles = tmp_path / "dist" / "tiles"
+    tiles.mkdir()
+    (tiles / "1m.webp").write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+    status, headers = status_of(f"{server}/tiles/1m.webp")
+    assert status == 200 and headers["Content-Type"] == "image/webp"
+
+
 def auth_header(password):
     import base64
 
@@ -313,7 +321,7 @@ def test_cache_headers():
     from ukeire_dojo.server import cache_control
 
     assert "immutable" in cache_control("assets/index-B7aVWNGr.js")
-    assert cache_control("tiles/1m.png") == "private, max-age=86400"
+    assert cache_control("tiles/1m.webp") == "private, max-age=86400"
     assert cache_control("index.html") == "no-cache"
 
 

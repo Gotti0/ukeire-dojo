@@ -43,6 +43,8 @@ from ukeire_dojo.rooms import LiveMatchClient, RoomError, RoomManager
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDS = "ESWN"
+# Python 3.12의 기본 표에는 .webp가 없고, 응답에 nosniff를 붙이므로 octet-stream으로 나가면 브라우저가 패 이미지를 표시하지 않는다.
+mimetypes.add_type("image/webp", ".webp")
 MAX_BODY = 4096  # /api/answer의 본문은 수십 바이트다. 큰 본문으로 메모리를 채우는 요청을 막는다.
 PASSWORD_ENV = "UKEIRE_DOJO_PASSWORD"
 PROFILE_COOKIE = "ukeire_profile"
