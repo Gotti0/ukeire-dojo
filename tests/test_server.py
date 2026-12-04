@@ -11,6 +11,7 @@ from http.server import ThreadingHTTPServer
 import pytest
 
 from ukeire_dojo.bank import SCHEMA
+from ukeire_dojo.explanations import SCHEMA as EXPLANATION_SCHEMA, problem_key
 from ukeire_dojo.practice import Practice, practice_weights
 from ukeire_dojo.server import Handler, ProblemPicker, RateLimiter, grade, public_problem
 
@@ -190,6 +191,34 @@ def test_http_round_trip(server):
     with pytest.raises(urllib.error.HTTPError) as missing:
         get(f"{server}/api/problem?min_loss=0.9")
     assert missing.value.code == 404
+
+
+def test_answer_only_displays_explanation_for_matching_problem(server, db, tmp_path):
+    row = db.execute("SELECT * FROM problems").fetchone()
+    path = tmp_path / "trainer-explanations.sqlite"
+    with sqlite3.connect(path) as explanations:
+        explanations.executescript(EXPLANATION_SCHEMA)
+        explanations.execute(
+            "INSERT INTO trainer_explanations VALUES (?, ?)", (problem_key(row), '["비교 해설"]')
+        )
+
+    def answer(problem_id):
+        data = json.dumps({"id": problem_id, "tile": "5s"}).encode()
+        with urllib.request.urlopen(f"{server}/api/answer", data) as response:
+            return json.load(response)
+
+    _, question = get(f"{server}/api/problem?min_loss=0.01&disagree=1")
+    assert "scenario_explanation" not in json.loads(question)
+    assert answer(row["id"])["scenario_explanation"] == ["비교 해설"]
+
+    other = insert(db, ai_best="E", eff_best=["C"], disagree=1, eff_loss=0.02)
+    assert "scenario_explanation" not in answer(other)
+    db.execute("UPDATE problems SET ai_best_riichi = 1 WHERE id = ?", (row["id"],))
+    db.commit()
+    assert "scenario_explanation" not in answer(row["id"])
+    with sqlite3.connect(path) as explanations:
+        explanations.execute("DROP TABLE trainer_explanations")
+    assert answer(other)["tile"] == "5s"
 
 
 def test_practice_records_one_answer_per_presentation_and_keeps_profiles_separate(server, tmp_path):
