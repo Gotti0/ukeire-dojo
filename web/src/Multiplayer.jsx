@@ -3,6 +3,7 @@ import PromptCopy from "./PromptCopy.jsx";
 import { buildDiscardHintPrompt } from "./prompt.js";
 import ResultTable from "./ResultTable.jsx";
 import { Melds, Tile } from "./TileView.jsx";
+import { playDiscard, useFreshFrom } from "./discardFx.js";
 import { doraOf, tileName } from "./tiles.js";
 
 const STORAGE_KEY = "ukeire_mp_session";
@@ -97,6 +98,7 @@ function LiveSeat({ room, match, seat, position }) {
   const { seatInfo, wind, who } = seatLabel(seat, match.table.dealer, room);
   const rel = RELATIVE[(seat - match.table.seat + 4) % 4];
   const isActive = match.phase === "DECISIONS" && match.table.activeSeat === seat;
+  const freshFrom = useFreshFrom(player.river.length);
   return (
     <div className={`seat seat-${position} ${isActive ? "seat-active" : ""}`}>
       <div className="seat-label">
@@ -114,7 +116,14 @@ function LiveSeat({ room, match, seat, position }) {
       )}
       <div className="river">
         {player.river.map((t, i) => (
-          <Tile key={i} code={t.tile} small dim={t.called} sideways={t.riichi} marks={t.tsumogiri ? ["tsumogiri"] : []} />
+          <Tile
+            key={i}
+            code={t.tile}
+            small
+            dim={t.called}
+            sideways={t.riichi}
+            marks={[t.tsumogiri && "tsumogiri", i >= freshFrom && "fresh"]}
+          />
         ))}
       </div>
       {player.melds.length > 0 && <Melds melds={player.melds} />}
@@ -164,6 +173,7 @@ export default function Multiplayer() {
   const retryDelayRef = useRef(1000);
   const hintControllerRef = useRef(null);
   const currentRevRef = useRef(null);
+  const riverLengthsRef = useRef(null);
 
   const resetSession = useCallback((message = "") => {
     hintControllerRef.current?.abort();
@@ -183,6 +193,22 @@ export default function Multiplayer() {
   const matchPhase = room?.match?.phase ?? null;
   const decisionRevision = room?.match?.decision?.revision ?? null;
   currentRevRef.current = decisionRevision;
+
+  useEffect(() => {
+    const players = room?.match?.table?.players;
+    if (!players) {
+      riverLengthsRef.current = null;
+      return;
+    }
+    const prev = riverLengthsRef.current;
+    riverLengthsRef.current = players.map((p) => p.river.length);
+    if (!prev) return;
+    // 서버는 마지막 상태만 보내므로 AI가 연달아 버린 패가 한 번에 도착한다. 좌석마다 소리를 조금씩 늦춰 각각 들리게 한다.
+    // 새 국이라 하천이 줄어든 좌석은 소리를 내지 않는다.
+    players
+      .filter((p, i) => p.river.length > prev[i])
+      .forEach((p, n) => playDiscard({ riichi: p.river.at(-1).riichi, delay: n * 0.12 }));
+  }, [room]);
 
   useEffect(() => {
     hintControllerRef.current?.abort();

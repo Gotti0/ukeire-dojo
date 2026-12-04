@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { isMuted, playDiscard, setMuted } from "./discardFx.js";
 import Explanation from "./Explanation.jsx";
 import HelpPage from "./HelpPage.jsx";
 import Multiplayer from "./Multiplayer.jsx";
@@ -222,6 +223,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [score, setScore] = useState({ solved: 0, aiMatch: 0, lossSum: 0 });
   const [practice, setPractice] = useState(null);
+  const [muted, setMutedState] = useState(isMuted);
 
   useEffect(() => {
     const readPage = () => {
@@ -278,6 +280,8 @@ export default function App() {
   }, [load, mode]);
 
   const discard = async (code) => {
+    // 채점 응답을 기다리면 소리가 늦으므로 클릭 즉시 낸다.
+    playDiscard();
     setBusy(true);
     setError(null);
     try {
@@ -346,6 +350,17 @@ export default function App() {
             푼 문제 {score.solved} · AI 일치 {score.aiMatch} · 평균 손실 {score.solved ? (score.lossSum / score.solved).toFixed(3) : "—"}
           </span>
         )}
+        <button
+          type="button"
+          className="sound-toggle"
+          aria-pressed={!muted}
+          onClick={() => {
+            setMuted(!muted);
+            setMutedState(!muted);
+          }}
+        >
+          {muted ? "효과음 꺼짐" : "효과음 켜짐"}
+        </button>
         <a className="repo-link" href={REPO_URL} target="_blank" rel="noopener noreferrer">
           GitHub
         </a>
