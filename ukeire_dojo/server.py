@@ -38,6 +38,7 @@ from urllib.parse import parse_qs, urlparse
 from xml.sax.saxutils import escape
 
 from ukeire_dojo.chart import render_history_chart_svg
+from ukeire_dojo.explanations import find_explanation
 from ukeire_dojo.practice import MISTAKE_LOSS, Practice, practice_weights, problem_kind
 from ukeire_dojo.rooms import LiveMatchClient, RoomError, RoomManager
 
@@ -561,6 +562,13 @@ class Handler(BaseHTTPRequestHandler):
                     result = grade(row, saved_tile)
                 result["practice"] = self.practice.summary(profile)
                 result["mistake_kind"] = kind if result["chosen_ai_loss"] >= MISTAKE_LOSS else None
+            try:
+                explanation = find_explanation(self.db_path.with_name("trainer-explanations.sqlite"), row)
+            except (sqlite3.Error, ValueError) as e:
+                self.log_error("trainer explanation unavailable: %s", e)
+            else:
+                if explanation is not None:
+                    result["scenario_explanation"] = explanation
             self._send_json(HTTPStatus.OK, result)
         except (ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
