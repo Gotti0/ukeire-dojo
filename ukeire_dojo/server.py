@@ -1,6 +1,6 @@
 """문제은행(SQLite)에서 문제를 내고 타패를 채점하는 HTTP 서버. 표준 라이브러리만 쓴다.
 
-GET  /api/problem?min_loss=0.01&disagree=1&opp_riichi=any&menzen=any   문제 하나(정답 정보 없음)
+GET  /api/problem?min_loss=0.01&disagree=mix&opp_riichi=any&menzen=any 문제 하나(정답 정보 없음). disagree는 1, 0, any, mix
 POST /api/answer {"id": 123, "tile": "5m"}                                 채점 결과
 브라우저는 출제 응답의 attempt_id를 채점 요청에 보내 풀이를 기록한다.
 그 밖의 경로는 web/dist(빌드한 화면)의 정적 파일을 준다.
@@ -49,6 +49,9 @@ mimetypes.add_type("image/webp", ".webp")
 MAX_BODY = 4096  # /api/answer의 본문은 수십 바이트다. 큰 본문으로 메모리를 채우는 요청을 막는다.
 PASSWORD_ENV = "UKEIRE_DOJO_PASSWORD"
 PROFILE_COOKIE = "ukeire_profile"
+# 갈리는 문제만 내면 '효율 최선은 늘 오답'이라는 요령으로 풀 수 있다. 트레이너의 중심인 갈리는 문제를 2/3로 남기고
+# 효율이 정답인 문제를 1/3 섞어 효율을 따를지부터 판단하게 한다.
+AGREE_SHARE = 1 / 3
 PRACTICE_TOKEN = re.compile(r"[0-9a-f]{32}")
 ROOM_EVENTS_PATH = re.compile(r"^/api/rooms/([A-Za-z0-9]+)/events$")
 ROOM_STATE_PATH = re.compile(r"^/api/rooms/([A-Za-z0-9]+)$")
@@ -91,24 +94,42 @@ def _tri(value: str | None) -> bool | None:
     raise ValueError(f"expected 1, 0 or any: {value}")
 
 
+def ai_loss(entry: dict) -> float:
+    return min(v for v in (entry["dahai"], entry["riichi"]) if v is not None)
+
+
 class ProblemPicker:
-    """출제용 요약(id, eff_loss, 분류 3개)만 메모리에 두고 조건에 맞는 문제를 고르게 뽑는다.
+    """출제용 요약(id, 판단 손실, 분류 3개)만 메모리에 두고 조건에 맞는 문제를 고르게 뽑는다.
 
     처음에는 SQL의 ORDER BY random()을 썼다. 그런데 인덱스를 못 타는 필터 조합에서 18만 행 기준 요청당 약 0.5초가 걸렸다.
     공개 서버에서 이 정도면 요청 몇 개로 서버를 붙잡을 수 있다. 그래서 (disagree, opp_riichi, menzen) 8칸으로 나누고 칸마다
-    eff_loss로 정렬해 두었다. 요청마다 이진 탐색으로 고르고, 시작할 때 한 번 읽는 데 약 0.6초가 걸린다.
+    판단 손실로 정렬해 두었다. 요청마다 이진 탐색으로 고른다.
+
+    판단 손실은 효율을 따를지 벗어날지 잘못 골랐을 때 잃는 AI 손실이다. 갈리는 문제는 eff_loss와 같다. 효율이 정답인 문제는
+    eff_loss가 늘 0이라 손실 필터를 걸면 모두 빠졌다. 그래서 효율 최선 밖 후보 중 가장 나은 수의 손실을 쓴다. 문제은행에 열을
+    더하면 운영 중인 문제은행 파일을 다시 만들어야 하므로 시작할 때 ai 값에서 계산한다. 18만 행 기준 읽는 시간이 약 0.9초에서 약 3초로 는다.
     """
 
     def __init__(self, db: sqlite3.Connection, rng: random.Random | None = None) -> None:
         self._rng = rng or random.Random()
         self._buckets: dict[tuple[int, int, int], tuple[list[float], list[int]]] = {}
+        entries: dict[tuple[int, int, int], list[tuple[float, int]]] = {}
         rows = db.execute(
-            "SELECT disagree, opp_riichi, menzen, eff_loss, id FROM problems ORDER BY disagree, opp_riichi, menzen, eff_loss"
-        ).fetchall()
-        for d, o, m, loss, problem_id in rows:
-            losses, ids = self._buckets.setdefault((d, o, m), ([], []))
-            losses.append(loss)
-            ids.append(problem_id)
+            """SELECT disagree, opp_riichi, menzen, eff_loss, id,
+                      CASE WHEN disagree THEN NULL ELSE ai END,
+                      CASE WHEN disagree THEN NULL ELSE eff_best END
+               FROM problems"""
+        )
+        for d, o, m, eff_loss, problem_id, ai, eff_best in rows:
+            if d:
+                stake = eff_loss
+            else:
+                efficient = set(json.loads(eff_best))
+                stake = min((ai_loss(v) for t, v in json.loads(ai).items() if t not in efficient), default=0.0)
+            entries.setdefault((d, o, m), []).append((stake, problem_id))
+        for key, items in entries.items():
+            items.sort()
+            self._buckets[key] = ([s for s, _ in items], [i for _, i in items])
 
     def pick(
         self,
@@ -117,8 +138,26 @@ class ProblemPicker:
         opp_riichi: bool | None = None,
         menzen: bool | None = None,
         weights: dict[str, float] | None = None,
+        agree_share: float | None = None,
     ) -> int | None:
-        wanted = (disagree, opp_riichi, menzen)
+        """agree_share를 주면 disagree는 무시하고, 효율이 정답인 문제를 그 비율로 섞는다. 한쪽이 비면 다른 쪽에서만 낸다."""
+        if agree_share is None:
+            spans = self._spans((disagree, opp_riichi, menzen), min_loss, weights)
+        else:
+            disagreeing = self._spans((True, opp_riichi, menzen), min_loss, weights)
+            agreeing = self._spans((False, opp_riichi, menzen), min_loss, weights)
+            if disagreeing and agreeing:
+                spans = agreeing if self._rng.random() < agree_share else disagreeing
+            else:
+                spans = disagreeing or agreeing
+        if not spans:
+            return None
+        ids, start, size, _ = self._rng.choices(
+            spans, weights=[size * weight for _, _, size, weight in spans],
+        )[0]
+        return ids[start + self._rng.randrange(size)]
+
+    def _spans(self, wanted: tuple, min_loss: float, weights: dict[str, float] | None) -> list:
         spans = []
         for key, (losses, ids) in self._buckets.items():
             if all(w is None or int(w) == k for w, k in zip(wanted, key)):
@@ -126,12 +165,7 @@ class ProblemPicker:
                 if start < len(ids):
                     weight = weights[problem_kind(key[1], key[2])] if weights else 1
                     spans.append((ids, start, len(ids) - start, weight))
-        if not spans:
-            return None
-        ids, start, size, _ = self._rng.choices(
-            spans, weights=[size * weight for _, _, size, weight in spans],
-        )[0]
-        return ids[start + self._rng.randrange(size)]
+        return spans
 
 
 def public_problem(row: sqlite3.Row) -> dict:
@@ -176,10 +210,6 @@ def grade(row: sqlite3.Row, tile: str) -> dict:
     ai = json.loads(row["ai"])
     if tile not in efficiency:
         raise ValueError(f"not a legal discard: {tile}")
-
-    def loss(entry: dict) -> float:
-        return min(v for v in (entry["dahai"], entry["riichi"]) if v is not None)
-
     table = sorted(
         (
             {
@@ -189,7 +219,7 @@ def grade(row: sqlite3.Row, tile: str) -> dict:
                 "waits": efficiency[t]["tiles"],
                 "ai_dahai": ai[t]["dahai"],
                 "ai_riichi": ai[t]["riichi"],
-                "ai_loss": loss(ai[t]),
+                "ai_loss": ai_loss(ai[t]),
             }
             for t in efficiency
         ),
@@ -495,12 +525,14 @@ class Handler(BaseHTTPRequestHandler):
                 summary = self.practice.summary(profile) if self.practice else None
                 if self.practice is not None and profile is not None:
                     self.practice.touch_visitor(profile)
+                mix = query.get("disagree") == "mix"
                 problem_id = self.picker.pick(
                     min_loss=min_loss,
-                    disagree=_tri(query.get("disagree")),
+                    disagree=None if mix else _tri(query.get("disagree")),
                     opp_riichi=_tri(query.get("opp_riichi")),
                     menzen=_tri(query.get("menzen")),
                     weights=practice_weights(summary) if adaptive and summary else None,
+                    agree_share=AGREE_SHARE if mix else None,
                 )
             except ValueError as e:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})

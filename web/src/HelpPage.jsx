@@ -27,6 +27,7 @@ export default function HelpPage({ onNavigate }) {
             <li>결과에서 내 선택, AI 최선, 효율 최선과 후보별 샨텐·유효패를 비교합니다.</li>
             <li><strong>다음 문제</strong> 또는 Enter를 눌러 계속합니다.</li>
           </ol>
+          <p>기본 출제는 효율 최선과 AI 최선이 <strong>갈리는 문제</strong> 2/3에 효율 최선이 정답인 <strong>같은 문제</strong> 1/3을 섞어, 효율을 따를지부터 판단하게 합니다. <strong>판단 손실</strong>은 그 판단을 잘못했을 때 잃는 AI 손실입니다.</p>
           <p><strong>약점 우선</strong>은 자주 틀리는 유형의 출제 비중을 높입니다. 기록은 <strong>내 유형별 풀이 통계</strong>에서 확인할 수 있습니다.</p>
         </section>
 
