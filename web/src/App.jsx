@@ -12,7 +12,7 @@ const ROUND_WIND = { E: "동", S: "남", W: "서", N: "북" };
 const RELATIVE = ["나", "하가", "대면", "상가"];
 const REPO_URL = "https://github.com/Gotti0/ukeire-dojo";
 
-const DEFAULT_FILTERS = { minLoss: "0.01", disagree: "1", oppRiichi: "any", menzen: "any", adaptive: "1" };
+const DEFAULT_FILTERS = { minLoss: "0.01", disagree: "mix", oppRiichi: "any", menzen: "any", adaptive: "1" };
 const PRACTICE_LABELS = {
   opp_riichi: "상대 리치 대응",
   open_hand: "울기 손",
@@ -190,8 +190,8 @@ function Filters({ filters, onChange, busy }) {
   );
   return (
     <div className="filters">
-      {select("minLoss", "효율 최선의 AI 손실 ≥", [["0", "0"], ["0.005", "0.005"], ["0.01", "0.01"], ["0.02", "0.02"], ["0.05", "0.05"]])}
-      {select("disagree", "효율·AI", [["1", "갈리는 문제만"], ["any", "전부"], ["0", "같은 문제만"]])}
+      {select("minLoss", "판단 손실 ≥", [["0", "0"], ["0.005", "0.005"], ["0.01", "0.01"], ["0.02", "0.02"], ["0.05", "0.05"]])}
+      {select("disagree", "효율·AI", [["mix", "섞어서(같은 문제 1/3)"], ["1", "갈리는 문제만"], ["any", "전부"], ["0", "같은 문제만"]])}
       {select("oppRiichi", "상대 리치", [["any", "상관없음"], ["1", "있음"], ["0", "없음"]])}
       {select("menzen", "내 손", [["any", "상관없음"], ["1", "문전"], ["0", "울기"]])}
       {select("adaptive", "출제 방식", [["1", "약점 우선"], ["0", "균등 출제"]])}

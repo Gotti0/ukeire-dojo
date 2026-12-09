@@ -45,13 +45,13 @@ AI = {
 }
 
 
-def insert(db, *, ai_best, eff_best, disagree, eff_loss, opp_riichi=1, menzen=1):
+def insert(db, *, ai_best, eff_best, disagree, eff_loss, opp_riichi=1, menzen=1, ai=AI):
     db.execute("INSERT OR IGNORE INTO sources VALUES ('t', 1, 1, 1)")
     cursor = db.execute(
         """INSERT INTO problems (source, round_index, honba, step, seat, junme, menzen, opp_riichi, shanten, hand, state,
              efficiency, ai, eff_best, ai_best, ai_best_riichi, disagree, eff_loss)
            VALUES ('t', 4, 1, (SELECT COUNT(*) FROM problems), 0, 7, ?, ?, 0, '[]', ?, ?, ?, ?, ?, 0, ?, ?)""",
-        (menzen, opp_riichi, json.dumps(STATE), json.dumps(EFFICIENCY), json.dumps(AI), json.dumps(eff_best),
+        (menzen, opp_riichi, json.dumps(STATE), json.dumps(EFFICIENCY), json.dumps(ai), json.dumps(eff_best),
          ai_best, disagree, eff_loss),
     )
     db.commit()
@@ -123,6 +123,35 @@ def test_picker_is_uniform_over_matches(db):
     assert all(850 <= c <= 1150 for c in counts.values()), counts
 
 
+def test_picker_uses_deviation_loss_for_agreeing_problems(db):
+    # 효율 최선(E) 밖 후보 중 가장 나은 수는 C(dahai 0.02, riichi 0.03)라 판단 손실은 0.02다.
+    clear = insert(db, ai_best="E", eff_best=["E"], disagree=0, eff_loss=0.0)
+    close_ai = {**AI, "5s": {"dahai": None, "riichi": 0.004}}
+    insert(db, ai_best="E", eff_best=["E"], disagree=0, eff_loss=0.0, ai=close_ai)
+    picker = ProblemPicker(db, rng=random.Random(0))
+    assert {picker.pick(min_loss=0.01, disagree=False) for _ in range(50)} == {clear}
+    assert picker.pick(min_loss=0.02, disagree=False) == clear, "min_loss는 이상(>=)이다"
+    assert picker.pick(min_loss=0.03, disagree=False) is None
+
+
+def test_picker_mixes_agreeing_problems_at_share(db):
+    disagreeing = {insert(db, ai_best="E", eff_best=["C"], disagree=1, eff_loss=0.02) for _ in range(3)}
+    agreeing = insert(db, ai_best="E", eff_best=["E"], disagree=0, eff_loss=0.0)
+    picker = ProblemPicker(db, rng=random.Random(0))
+    picks = [picker.pick(min_loss=0.01, agree_share=1 / 3) for _ in range(3000)]
+    # 문제 수가 3:1이어도 효율이 정답인 문제는 1/3로 나와야 한다. 기대 1000회, 허용 ±10%.
+    assert 900 <= picks.count(agreeing) <= 1100
+    assert set(picks) == disagreeing | {agreeing}
+
+
+def test_picker_mix_falls_back_to_the_side_that_matches(db):
+    disagreeing = insert(db, ai_best="E", eff_best=["C"], disagree=1, eff_loss=0.05)
+    insert(db, ai_best="E", eff_best=["E"], disagree=0, eff_loss=0.0)
+    picker = ProblemPicker(db, rng=random.Random(0))
+    assert {picker.pick(min_loss=0.05, agree_share=1 / 3) for _ in range(50)} == {disagreeing}
+    assert picker.pick(min_loss=0.5, agree_share=1 / 3) is None
+
+
 def test_practice_weights_respect_all_filters(db, tmp_path):
     riichi = insert(db, ai_best="E", eff_best=["C"], disagree=1, eff_loss=0.02)
     closed = insert(db, ai_best="E", eff_best=["C"], disagree=1, eff_loss=0.02, opp_riichi=0)
@@ -191,6 +220,14 @@ def test_http_round_trip(server):
     with pytest.raises(urllib.error.HTTPError) as missing:
         get(f"{server}/api/problem?min_loss=0.9")
     assert missing.value.code == 404
+
+
+def test_problem_accepts_mixed_filter(server):
+    status, body = get(f"{server}/api/problem?min_loss=0.01&disagree=mix")
+    assert status == 200 and "id" in json.loads(body)
+    with pytest.raises(urllib.error.HTTPError) as bad:
+        get(f"{server}/api/problem?disagree=sometimes")
+    assert bad.value.code == 400
 
 
 def test_answer_only_displays_explanation_for_matching_problem(server, db, tmp_path):
