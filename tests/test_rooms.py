@@ -4,13 +4,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 
 import pytest
 
 from ukeire_dojo import rooms
 from ukeire_dojo.bank import SCHEMA
-from ukeire_dojo.rooms import _CHECKPOINT, LiveMatchClient, RoomManager
+from ukeire_dojo.rooms import _CHECKPOINT, LiveMatchClient, RoomError, RoomManager
 from ukeire_dojo.server import Handler, ProblemPicker, RateLimiter, Server
 from tests.test_server import insert
 
@@ -411,6 +412,64 @@ def test_replay_starts_with_ai_takeover_for_disconnected_player(live_server):
     finally:
         s0.close()
         s1.close()
+
+
+def test_idle_rooms_are_swept_with_their_engine_series(tmp_path):
+    now = [1000.0]
+    client = LiveMatchClient(bot_mode="scripted", work_root=tmp_path / "live-work")
+    manager = RoomManager(client, disconnect_grace_seconds=3600, idle_room_seconds=60, clock=lambda: now[0])
+    try:
+        idle = manager.create_room("떠난 사람")
+        idle_code = idle["roomCode"]
+        manager.start_match(idle_code, idle["token"])
+        idle_room, _, idle_token = manager.open_stream(idle_code, idle["token"])
+        manager.close_stream(idle_room, idle_token)
+        assert idle_room.seats[0].disconnect_timer is not None
+
+        watched = manager.create_room("보는 사람")
+        manager.open_stream(watched["roomCode"], watched["token"])
+
+        now[0] += 59
+        manager.create_room("유예 안")
+        assert manager.get_state(idle_code, idle["token"])["status"] == "PLAYING"
+
+        now[0] += 1
+        manager.create_room("정리 계기")
+        with pytest.raises(RoomError) as gone:
+            manager.get_state(idle_code, idle["token"])
+        assert gone.value.status == HTTPStatus.NOT_FOUND
+        assert idle_room.closed and idle_room.seats[0].disconnect_timer is None
+        with pytest.raises(RoomError, match="unknown room series"):
+            client.call("pending", roomId=idle_code, matchIndex=1)
+        # 스트림이 열려 있는 방은 오래돼도 남는다.
+        assert manager.get_state(watched["roomCode"], watched["token"])["status"] == "LOBBY"
+    finally:
+        manager.close()
+
+
+def test_sweep_never_starts_the_engine_just_to_delete(tmp_path):
+    now = [1000.0]
+    client = LiveMatchClient(bot_mode="scripted", work_root=tmp_path / "live-work")
+    manager = RoomManager(client, idle_room_seconds=60, clock=lambda: now[0])
+    try:
+        lobby = manager.create_room("로비만")
+        now[0] += 60
+        solo = manager.create_room("솔로")
+        with pytest.raises(RoomError):
+            manager.get_state(lobby["roomCode"], lobby["token"])
+        assert client._proc is None
+
+        manager.start_match(solo["roomCode"], solo["token"])
+        dead = client._proc
+        dead.kill()
+        dead.wait()
+        now[0] += 60
+        manager.create_room("정리 계기")
+        with pytest.raises(RoomError):
+            manager.get_state(solo["roomCode"], solo["token"])
+        assert client._proc is dead
+    finally:
+        manager.close()
 
 
 @pytest.mark.gpu
