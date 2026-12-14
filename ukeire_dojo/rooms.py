@@ -28,6 +28,7 @@ _MAX_PLAYERS = 4
 _MIN_HUMANS = 1
 _MAX_NAME_LEN = 20
 _DEFAULT_PING_SECONDS = 10.0
+_DEFAULT_IDLE_ROOM_SECONDS = 1800.0
 
 
 class RoomError(Exception):
@@ -169,25 +170,35 @@ class LiveMatchClient:
     def call(self, cmd: str, **params) -> dict:
         with self._lock:
             self._ensure_started()
-            req_id = self._next_id
-            self._next_id += 1
-            payload = {"id": req_id, "cmd": cmd, **params}
-            raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-            assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-            try:
-                self._proc.stdin.write(raw)
-                self._proc.stdin.flush()
-            except OSError as e:
-                raise RoomError(HTTPStatus.SERVICE_UNAVAILABLE, f"대국 엔진 통신 오류: {self._exit_hint()}") from e
-            line = self._proc.stdout.readline()
-            if not line:
-                raise RoomError(HTTPStatus.SERVICE_UNAVAILABLE, f"대국 엔진이 종료되었습니다: {self._exit_hint()}")
-            reply = json.loads(line.decode("utf-8"))
-            if reply.get("id") != req_id:
-                raise RoomError(HTTPStatus.INTERNAL_SERVER_ERROR, f"대국 엔진 응답 순서 불일치: {reply}")
-            if not reply.get("ok", False):
-                raise RoomError(HTTPStatus.BAD_REQUEST, reply.get("error", "대국 엔진 오류"))
-            return reply["result"]
+            return self._request(cmd, params)
+
+    def delete_series(self, room_id: str) -> None:
+        with self._lock:
+            # 프로세스가 죽었다면 시리즈도 함께 사라졌다. 지우려고 엔진과 모델을 다시 띄우지 않는다.
+            if self._proc is None or self._proc.poll() is not None:
+                return
+            self._request("delete_series", {"roomId": room_id})
+
+    def _request(self, cmd: str, params: dict) -> dict:
+        req_id = self._next_id
+        self._next_id += 1
+        payload = {"id": req_id, "cmd": cmd, **params}
+        raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        try:
+            self._proc.stdin.write(raw)
+            self._proc.stdin.flush()
+        except OSError as e:
+            raise RoomError(HTTPStatus.SERVICE_UNAVAILABLE, f"대국 엔진 통신 오류: {self._exit_hint()}") from e
+        line = self._proc.stdout.readline()
+        if not line:
+            raise RoomError(HTTPStatus.SERVICE_UNAVAILABLE, f"대국 엔진이 종료되었습니다: {self._exit_hint()}")
+        reply = json.loads(line.decode("utf-8"))
+        if reply.get("id") != req_id:
+            raise RoomError(HTTPStatus.INTERNAL_SERVER_ERROR, f"대국 엔진 응답 순서 불일치: {reply}")
+        if not reply.get("ok", False):
+            raise RoomError(HTTPStatus.BAD_REQUEST, reply.get("error", "대국 엔진 오류"))
+        return reply["result"]
 
     def _exit_hint(self) -> str:
         if self._stderr is not None:
@@ -248,6 +259,9 @@ class Room:
     round_end_confirmations: set[int] = field(default_factory=set)
     first_match_result: dict | None = None
     second_match_result: dict | None = None
+    last_seen_at: float = 0.0
+    # 목록에서 빠지기 전에 방 객체를 이미 얻은 요청이 지워진 방을 계속 쓰지 못하게 한다.
+    closed: bool = False
 
     @property
     def hints_enabled(self) -> bool:
@@ -277,11 +291,13 @@ class RoomManager:
         *,
         disconnect_grace_seconds: float = 15.0,
         ping_interval: float = _DEFAULT_PING_SECONDS,
+        idle_room_seconds: float = _DEFAULT_IDLE_ROOM_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.client = client
         self.disconnect_grace_seconds = disconnect_grace_seconds
         self.ping_interval = ping_interval
+        self.idle_room_seconds = idle_room_seconds
         self._clock = clock
         self._rooms_lock = threading.Lock()
         self._rooms: dict[str, Room] = {}
@@ -316,6 +332,8 @@ class RoomManager:
         return room
 
     def _require_seat(self, room: Room, token: str | None) -> SeatSlot:
+        if room.closed:
+            raise RoomError(HTTPStatus.NOT_FOUND, "존재하지 않는 방 코드입니다.")
         if not token:
             raise RoomError(HTTPStatus.UNAUTHORIZED, "참가자 토큰이 필요합니다.")
         for slot in room.seats:
@@ -341,14 +359,52 @@ class RoomManager:
             slot.ai_takeover = False
         return changed
 
+    def _sweep_idle_rooms(self) -> None:
+        now = self._clock()
+        with self._rooms_lock:
+            rooms = list(self._rooms.values())
+        removed: list[Room] = []
+        for room in rooms:
+            # AI가 남은 경기를 끝까지 두는 동안에는 방 락이 오래 잡힌다. 쓰이는 방이므로 기다리지 않고 넘어간다.
+            if not room.lock.acquire(blocking=False):
+                continue
+            try:
+                if room.closed or any(s.active_streams > 0 for s in room.seats):
+                    continue
+                if now - room.last_seen_at < self.idle_room_seconds:
+                    continue
+                room.closed = True
+                for slot in room.seats:
+                    self._cancel_timer(slot)
+                room.cond.notify_all()
+                removed.append(room)
+            finally:
+                room.lock.release()
+        if not removed:
+            return
+        with self._rooms_lock:
+            for room in removed:
+                if self._rooms.get(room.code) is room:
+                    del self._rooms[room.code]
+        for room in removed:
+            if room.status == "LOBBY":
+                continue
+            try:
+                self.client.delete_series(room.code)
+            except RoomError:
+                # 엔진과 통신이 끊겼다면 시리즈도 함께 사라졌다. 정리 실패로 새 방 만들기를 막지 않는다.
+                pass
+
     def create_room(self, name: object) -> dict:
         clean = _clean_name(name)
+        # 방이 늘어나는 곳은 여기뿐이므로, 여기서 정리하면 별도 스레드 없이 방 수가 제한된다.
+        self._sweep_idle_rooms()
         token = secrets.token_hex(16)
         with self._rooms_lock:
             if self._closed:
                 raise RoomError(HTTPStatus.SERVICE_UNAVAILABLE, "서버가 종료 중입니다.")
             code = self._new_code()
-            room = Room(code=code, host_seat=0)
+            room = Room(code=code, host_seat=0, last_seen_at=self._clock())
             room.seats[0] = SeatSlot(seat=0, kind="human", name=clean, token=token, ready=False, connected=True)
             self._rooms[code] = room
         with room.lock:
@@ -357,6 +413,8 @@ class RoomManager:
     def join_room(self, code: str, name: object, existing_token: str | None = None) -> dict:
         room = self._get_room(code)
         with room.lock:
+            if room.closed:
+                raise RoomError(HTTPStatus.NOT_FOUND, "존재하지 않는 방 코드입니다.")
             if existing_token:
                 for slot in room.seats:
                     if slot.kind == "human" and slot.token == existing_token:
@@ -598,6 +656,8 @@ class RoomManager:
 
     def close_stream(self, room: Room, token: str) -> None:
         with room.lock:
+            # 방을 나간 참가자의 스트림이 닫힐 때도 갱신해야 남은 사람이 모두 끊긴 방이 정리 대상이 된다.
+            room.last_seen_at = self._clock()
             slot = next((s for s in room.seats if s.kind == "human" and s.token == token), None)
             if slot is None:
                 return
