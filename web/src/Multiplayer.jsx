@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import GameTable, { POSITIONS, RELATIVE, WINDS } from "./GameTable.jsx";
 import PromptCopy from "./PromptCopy.jsx";
 import { buildDiscardHintPrompt } from "./prompt.js";
 import ResultTable from "./ResultTable.jsx";
 import { Melds, Tile } from "./TileView.jsx";
-import { playDiscard, useFreshFrom } from "./discardFx.js";
-import { doraOf, tileName } from "./tiles.js";
+import { playDiscard } from "./discardFx.js";
+import { tileName } from "./tiles.js";
 
 const STORAGE_KEY = "ukeire_mp_session";
-const WINDS = "동남서북";
-const RELATIVE = ["나", "하가", "대면", "상가"];
+const AUTO_KEY = "ukeire_mp_auto";
 const OUTCOME_LABELS = {
   TSUMO: "쯔모 화료",
   RON: "론 화료",
@@ -22,6 +22,15 @@ const ABORTIVE_LABELS = {
   FOUR_KANS: "사깡산료",
   TRIPLE_RON: "삼가화",
 };
+const CALL_TEXT = { CHI: "치", PON: "퐁", DAIMINKAN: "깡", ANKAN: "깡", KAKAN: "깡" };
+const AUTO_OPTIONS = [
+  ["win", "자동 화료", "쯔모·론을 할 수 있으면 바로 화료합니다."],
+  ["noCall", "울기 안 함", "치·퐁·깡을 물어볼 때 자동으로 패스합니다. 론은 건너뛰지 않습니다."],
+  ["tsumogiri", "쯔모기리", "리치·깡 같은 다른 선택지가 없으면 뽑은 패를 바로 버립니다."],
+];
+const FLASH_MS = 1400;
+// 화료 글자가 먼저 보이고 정산 결과가 뜨도록 결과 표시를 조금 늦춘다.
+const SETTLEMENT_DELAY_MS = 1100;
 
 function readSession() {
   try {
@@ -45,6 +54,40 @@ function saveSession(session) {
   } catch {
     // 무시한다.
   }
+}
+
+function readAuto() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(AUTO_KEY) || "{}");
+    return { win: Boolean(parsed.win), noCall: Boolean(parsed.noCall), tsumogiri: Boolean(parsed.tsumogiri) };
+  } catch {
+    return { win: false, noCall: false, tsumogiri: false };
+  }
+}
+
+function saveAuto(auto) {
+  try {
+    localStorage.setItem(AUTO_KEY, JSON.stringify(auto));
+  } catch {
+    // 저장하지 못하면 이번 방문 동안만 유지된다.
+  }
+}
+
+/** 켜 둔 자동 행동 중 지금 결정에 해당하는 것. 화료할 수 있는 결정은 자동 화료가 꺼져 있으면 건드리지 않는다. */
+function autoAction(actions, auto, draw) {
+  const win = actions.find((a) => a.type === "TSUMO_AGARI" || a.type === "RON_AGARI");
+  if (win) return auto.win ? win : null;
+  const hasDiscard = actions.some((a) => a.type === "DAHAI");
+  const pass = actions.find((a) => a.type === "PASS");
+  if (auto.noCall && pass && !hasDiscard) return pass;
+  if (auto.tsumogiri && draw && hasDiscard && actions.every((a) => a.type === "DAHAI")) {
+    return actions.find((a) => a.tsumogiri && a.tile === draw) || null;
+  }
+  return null;
+}
+
+function prefersReducedMotion() {
+  return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 }
 
 function syncRoomQuery(roomCode) {
@@ -93,60 +136,71 @@ function lastEventText(match, room) {
   return null;
 }
 
-function LiveSeat({ room, match, seat, position }) {
-  const player = match.table.players[seat];
-  const { seatInfo, wind, who } = seatLabel(seat, match.table.dealer, room);
-  const rel = RELATIVE[(seat - match.table.seat + 4) % 4];
-  const isActive = match.phase === "DECISIONS" && match.table.activeSeat === seat;
-  const freshFrom = useFreshFrom(player.river.length);
-  return (
-    <div className={`seat seat-${position} ${isActive ? "seat-active" : ""}`}>
-      <div className="seat-label">
-        <b>{rel}</b> {wind}가 · {who} · {player.score.toLocaleString()}점
-        {player.doubleRiichi && <span className="badge riichi">더블 리치</span>}
-        {!player.doubleRiichi && player.riichi && <span className="badge riichi">리치</span>}
-        {seatInfo.kind === "ai" && <span className="badge ai-badge">AI</span>}
-        {seatInfo.aiTakeover && <span className="badge takeover-badge">AI 대타 중</span>}
-        {seatInfo.kind === "human" && !seatInfo.connected && !seatInfo.aiTakeover && (
-          <span className="badge offline-badge">재접속 대기</span>
-        )}
-      </div>
-      {seat !== match.table.seat && (
-        <div className="concealed-count">손패 {player.concealed}장</div>
-      )}
-      <div className="river">
-        {player.river.map((t, i) => (
-          <Tile
-            key={i}
-            code={t.tile}
-            small
-            dim={t.called}
-            sideways={t.riichi}
-            marks={[t.tsumogiri && "tsumogiri", i >= freshFrom && "fresh"]}
-          />
-        ))}
-      </div>
-      {player.melds.length > 0 && <Melds melds={player.melds} />}
-    </div>
-  );
+function tableSeats(room, match) {
+  const me = match.table.seat;
+  const settlement = match.phase !== "DECISIONS" ? match.settlement : null;
+  return POSITIONS.map((position, offset) => {
+    const seat = (me + offset) % 4;
+    const player = match.table.players[seat];
+    const { seatInfo, wind, who } = seatLabel(seat, match.table.dealer, room);
+    return {
+      position,
+      seat,
+      rel: RELATIVE[offset],
+      wind,
+      name: who,
+      score: player.score,
+      riichi: player.riichi,
+      doubleRiichi: player.doubleRiichi,
+      river: player.river,
+      melds: player.melds,
+      concealed: player.concealed,
+      active: match.phase === "DECISIONS" && match.table.activeSeat === seat,
+      delta: settlement ? settlement.changes[seat] : null,
+      badges: (
+        <>
+          {seatInfo.kind === "ai" && <span className="badge ai-badge">AI</span>}
+          {seatInfo.aiTakeover && <span className="badge takeover-badge">AI 대타 중</span>}
+          {seatInfo.kind === "human" && !seatInfo.connected && !seatInfo.aiTakeover && (
+            <span className="badge offline-badge">재접속 대기</span>
+          )}
+        </>
+      ),
+    };
+  });
 }
 
-function actionLabel(action) {
+function ActionLabel({ action }) {
   switch (action.type) {
     case "TSUMO_AGARI":
       return "쯔모 화료";
     case "RON_AGARI":
       return "론";
     case "CHI":
-      return `치 (${action.consumed.map(tileName).join("+")} 사용)`;
+      return (
+        <>
+          치 <span className="action-tiles">{action.consumed.map((t, i) => <Tile key={i} code={t} small />)}</span>
+        </>
+      );
     case "PON":
-      return `퐁 ${tileName(action.tile)}${action.red ? " (적5)" : ""}`;
+      return (
+        <>
+          퐁{" "}
+          <span className="action-tiles">
+            {/* 적5를 쓰는 퐁과 쓰지 않는 퐁이 함께 나올 수 있어 손에서 내는 두 장을 그대로 보여 준다. */}
+            {[action.red ? `${action.tile}r` : action.tile, action.tile].map((t, i) => <Tile key={i} code={t} small />)}
+          </span>
+        </>
+      );
     case "DAIMINKAN":
-      return `대명깡 ${tileName(action.tile)}`;
     case "ANKAN":
-      return `암깡 ${tileName(action.tile)}`;
     case "KAKAN":
-      return `가깡 ${tileName(action.tile)}`;
+      return (
+        <>
+          {{ DAIMINKAN: "대명깡", ANKAN: "암깡", KAKAN: "가깡" }[action.type]}{" "}
+          <span className="action-tiles"><Tile code={action.tile} small /></span>
+        </>
+      );
     case "KYUSHU_KYUHAI":
       return "구종구패";
     case "PASS":
@@ -154,6 +208,30 @@ function actionLabel(action) {
     default:
       return action.type;
   }
+}
+
+function actionClass(type) {
+  if (type === "TSUMO_AGARI" || type === "RON_AGARI") return "btn-win";
+  if (type === "PASS") return "btn-pass";
+  return "btn-call";
+}
+
+/** 탁자 위에 띄우는 결과 카드. 접으면 탁자를 볼 수 있고 진행 버튼만 남는다. */
+function BoardOverlay({ title, titleClass = "", minimized, onToggle, children, actions }) {
+  return (
+    <div className={`board-overlay ${minimized ? "minimized" : ""}`}>
+      <div className="result overlay-card">
+        <div className="overlay-head">
+          <div className={`verdict ${titleClass}`}>{title}</div>
+          <button type="button" className="overlay-toggle" onClick={onToggle}>
+            {minimized ? "결과 보기" : "탁자 보기"}
+          </button>
+        </div>
+        {!minimized && children}
+        <div className="mp-lobby-actions">{actions}</div>
+      </div>
+    </div>
+  );
 }
 
 export default function Multiplayer() {
@@ -170,10 +248,17 @@ export default function Multiplayer() {
   const [hintState, setHintState] = useState(null);
   const [hintBusy, setHintBusy] = useState(false);
   const [hintError, setHintError] = useState("");
+  const [hoverTile, setHoverTile] = useState(null);
+  const [flashes, setFlashes] = useState([]);
+  const [shownSettlement, setShownSettlement] = useState(null);
+  const [minimizedOverlay, setMinimizedOverlay] = useState(null);
+  const [auto, setAuto] = useState(readAuto);
   const retryDelayRef = useRef(1000);
   const hintControllerRef = useRef(null);
   const currentRevRef = useRef(null);
-  const riverLengthsRef = useRef(null);
+  const snapshotRef = useRef(null);
+  const flashIdRef = useRef(0);
+  const autoSentRef = useRef(null);
 
   const resetSession = useCallback((message = "") => {
     hintControllerRef.current?.abort();
@@ -193,22 +278,73 @@ export default function Multiplayer() {
   const matchPhase = room?.match?.phase ?? null;
   const decisionRevision = room?.match?.decision?.revision ?? null;
   currentRevRef.current = decisionRevision;
+  // 마지막 국은 ROUND_END 없이 바로 MATCH_END가 되므로 두 단계 모두 정산 화면으로 본다.
+  const settlementKey =
+    (matchPhase === "ROUND_END" || matchPhase === "MATCH_END") && room?.match?.settlement
+      ? `${matchNumber}-${matchPhase}-${room.match.settlement.round.kyoku}-${room.match.settlement.round.honba}`
+      : null;
+
+  const pushFlashes = useCallback((items) => {
+    if (items.length === 0) return;
+    const stamped = items.map((item) => ({ ...item, id: ++flashIdRef.current }));
+    const ids = new Set(stamped.map((f) => f.id));
+    setFlashes((current) => [...current, ...stamped]);
+    window.setTimeout(() => setFlashes((current) => current.filter((f) => !ids.has(f.id))), FLASH_MS);
+  }, []);
 
   useEffect(() => {
-    const players = room?.match?.table?.players;
+    const match = room?.match;
+    const players = match?.table?.players;
     if (!players) {
-      riverLengthsRef.current = null;
+      snapshotRef.current = null;
       return;
     }
-    const prev = riverLengthsRef.current;
-    riverLengthsRef.current = players.map((p) => p.river.length);
-    if (!prev) return;
+    const prev = snapshotRef.current;
+    const next = {
+      matchNumber: match.matchNumber,
+      phase: match.phase,
+      rivers: players.map((p) => p.river.length),
+      melds: players.map((p) => p.melds.length),
+      kakans: players.map((p) => p.melds.filter((m) => m.type === "KAKAN").length),
+    };
+    snapshotRef.current = next;
+    if (!prev || prev.matchNumber !== next.matchNumber) return;
+    const where = (seat) => POSITIONS[(seat - match.table.seat + 4) % 4];
+    const items = [];
+    players.forEach((p, seat) => {
+      if (next.rivers[seat] > prev.rivers[seat] && p.river.at(-1).riichi) {
+        items.push({ position: where(seat), text: "리치", kind: "riichi" });
+      }
+      if (next.melds[seat] > prev.melds[seat]) {
+        items.push({ position: where(seat), text: CALL_TEXT[p.melds.at(-1).type] || "울기", kind: "call" });
+      } else if (next.kakans[seat] > prev.kakans[seat]) {
+        items.push({ position: where(seat), text: "깡", kind: "call" });
+      }
+    });
+    if (next.phase !== "DECISIONS" && prev.phase === "DECISIONS" && match.settlement) {
+      const s = match.settlement;
+      if (s.outcome === "TSUMO" || s.outcome === "RON") {
+        s.winners.forEach((w) => items.push({ position: where(w), text: s.outcome === "TSUMO" ? "쯔모" : "론", kind: "win" }));
+      } else {
+        items.push({ position: "center", text: OUTCOME_LABELS[s.outcome] || "유국", kind: "draw" });
+      }
+    }
+    pushFlashes(items);
     // 서버는 마지막 상태만 보내므로 AI가 연달아 버린 패가 한 번에 도착한다. 좌석마다 소리를 조금씩 늦춰 각각 들리게 한다.
     // 새 국이라 하천이 줄어든 좌석은 소리를 내지 않는다.
     players
-      .filter((p, i) => p.river.length > prev[i])
+      .filter((p, i) => next.rivers[i] > prev.rivers[i])
       .forEach((p, n) => playDiscard({ riichi: p.river.at(-1).riichi, delay: n * 0.12 }));
-  }, [room]);
+  }, [room, pushFlashes]);
+
+  useEffect(() => {
+    if (!settlementKey) return undefined;
+    const timer = window.setTimeout(
+      () => setShownSettlement(settlementKey),
+      prefersReducedMotion() ? 0 : SETTLEMENT_DELAY_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [settlementKey]);
 
   useEffect(() => {
     hintControllerRef.current?.abort();
@@ -217,6 +353,7 @@ export default function Multiplayer() {
     setHintState(null);
     setHintBusy(false);
     setHintError("");
+    setHoverTile(null);
   }, [matchNumber, matchPhase, decisionRevision]);
 
   useEffect(() => () => hintControllerRef.current?.abort(), []);
@@ -351,6 +488,28 @@ export default function Multiplayer() {
     }
   };
 
+  const decision = room?.match?.decision ?? null;
+  const draw = room?.match?.table?.draw ?? null;
+  const pendingAuto = decision && !busy ? autoAction(decision.actions || [], auto, draw) : null;
+  useEffect(() => {
+    if (!pendingAuto || autoSentRef.current === decisionRevision) return undefined;
+    // 사람이 무엇이 자동으로 나갔는지 볼 수 있게 아주 잠깐 기다린다.
+    const timer = window.setTimeout(() => {
+      autoSentRef.current = decisionRevision;
+      withRoomPost("action", { revision: decisionRevision, action: pendingAuto.code });
+    }, 350);
+    return () => window.clearTimeout(timer);
+    // withRoomPost는 렌더마다 새로 만들어지지만 결정 번호가 같으면 같은 요청을 보내므로 의존성에서 뺀다.
+  }, [pendingAuto?.code, decisionRevision]);
+
+  const toggleAuto = (key) => {
+    setAuto((current) => {
+      const next = { ...current, [key]: !current[key] };
+      saveAuto(next);
+      return next;
+    });
+  };
+
   const copyInvite = async () => {
     if (!room) return;
     const url = `${window.location.origin}/?room=${room.roomCode}`;
@@ -363,7 +522,6 @@ export default function Multiplayer() {
   };
 
   const requestHint = async () => {
-    const decision = room?.match?.decision;
     if (!session || !decision || hintBusy) return;
     const requestedRev = decision.revision;
     hintControllerRef.current?.abort();
@@ -531,13 +689,12 @@ export default function Multiplayer() {
   }
 
   const match = room.match;
-  const seatAt = (offset) => (match.table.seat + offset) % 4;
-  const decision = match.decision;
   const actions = decision?.actions || [];
   const dahaiActions = actions.filter((a) => a.type === "DAHAI");
   const riichiActions = actions.filter((a) => a.type === "RIICHI_DAHAI");
   const specialActions = actions.filter((a) => a.type !== "DAHAI" && a.type !== "RIICHI_DAHAI");
   const activeDiscards = riichiMode ? riichiActions : dahaiActions;
+  const discardTurn = activeDiscards.length > 0;
 
   const findDiscardAction = (code, isDraw) => {
     const exact = activeDiscards.find((a) => a.tile === code && a.tsumogiri === isDraw);
@@ -550,6 +707,147 @@ export default function Multiplayer() {
   const activeHint = decision && hintState && hintState.revision === decision.revision ? hintState : null;
   const firstResult = room.firstMatchResult;
   const secondResult = room.secondMatchResult;
+  const lastEvent = match.table.lastEvent;
+  const myMelds = match.table.players[match.table.seat].melds;
+
+  const handTile = (code, key, isDraw) => {
+    const action = findDiscardAction(code, isDraw);
+    return (
+      <Tile
+        key={key}
+        code={code}
+        marks={[
+          riichiMode && action && "riichi-cand",
+          !riichiMode && activeHint && code === activeHint.bestTile && "ai-best",
+          discardTurn && !action && "blocked",
+        ]}
+        disabled={busy || !decision || !action}
+        onHover={setHoverTile}
+        onClick={() => action && withRoomPost("action", { revision: decision.revision, action: action.code })}
+      />
+    );
+  };
+
+  const turnStatus =
+    match.phase !== "DECISIONS"
+      ? ""
+      : decision
+        ? (riichiMode ? "리치 선언패를 고르세요" : "행동을 선택하세요")
+        : (match.decisionSubmitted ? "선택 완료 · 다른 응답을 기다리는 중…" : "다른 참가자·AI의 차례를 기다리는 중…");
+
+  let overlay = null;
+  if (match.phase === "ROUND_END" && settlement && shownSettlement === settlementKey) {
+    const minimized = minimizedOverlay === settlementKey;
+    overlay = (
+      <BoardOverlay
+        title={
+          <>
+            동{settlement.round.kyoku}국 {settlement.round.honba}본장 정산 ·{" "}
+            {OUTCOME_LABELS[settlement.outcome] || settlement.outcome}
+            {settlement.abortive ? ` (${ABORTIVE_LABELS[settlement.abortive] || settlement.abortive})` : ""}
+          </>
+        }
+        minimized={minimized}
+        onToggle={() => setMinimizedOverlay(minimized ? null : settlementKey)}
+        actions={
+          <>
+            <button
+              type="button"
+              className="next"
+              disabled={busy || match.roundEndConfirmed}
+              onClick={() => withRoomPost("next-round", { kyoku: settlement.round.kyoku, honba: settlement.round.honba })}
+            >
+              {match.roundEndConfirmed ? "다른 참가자 확인 대기 중" : "다음 국 진행"}
+            </button>
+            <span className="muted">
+              확인 {match.roundEndConfirmedCount} / {match.roundEndRequiredCount}명
+            </span>
+          </>
+        }
+      >
+        {settlement.winners.length > 0 && (
+          <p className="muted">
+            화료: {settlement.winners.map((w) => seatLabel(w, match.table.dealer, room).who).join(", ")}
+            {settlement.loser >= 0 ? ` · 방총: ${seatLabel(settlement.loser, match.table.dealer, room).who}` : ""}
+          </p>
+        )}
+        <ResultTable label="국 정산 점수">
+          <thead>
+            <tr><th>좌석</th><th>참가자</th><th>변동</th><th>점수</th><th>순위</th></tr>
+          </thead>
+          <tbody>
+            {room.seats.map((slot) => (
+              <tr key={slot.seat} className={slot.seat === room.mySeat ? "ai-row" : ""}>
+                <td>{WINDS[slot.seat]}가</td>
+                <td>{slot.name || `좌석 ${slot.seat + 1}`}</td>
+                <td className={settlement.changes[slot.seat] > 0 ? "delta-up" : settlement.changes[slot.seat] < 0 ? "delta-down" : ""}>
+                  {settlement.changes[slot.seat] >= 0 ? `+${settlement.changes[slot.seat].toLocaleString()}` : settlement.changes[slot.seat].toLocaleString()}
+                </td>
+                <td>{settlement.scores[slot.seat].toLocaleString()}</td>
+                <td>{settlement.ranks[slot.seat]}위</td>
+              </tr>
+            ))}
+          </tbody>
+        </ResultTable>
+      </BoardOverlay>
+    );
+  } else if (room.status === "MATCH_END" && settlement && shownSettlement === settlementKey) {
+    const endKey = settlementKey;
+    const minimized = minimizedOverlay === endKey;
+    overlay = (
+      <BoardOverlay
+        title={room.solo ? "싱글플레이 동풍전 종료" : "1경기 동풍전 종료"}
+        titleClass="good"
+        minimized={minimized}
+        onToggle={() => setMinimizedOverlay(minimized ? null : endKey)}
+        actions={
+          <>
+            {room.canStartReplay && (
+              <button type="button" className="btn-start" disabled={busy} onClick={() => withRoomPost("replay")}>
+                같은 패산으로 2경기 시작
+              </button>
+            )}
+            {!room.solo && !room.canStartReplay && (
+              <span className="muted">방장이 같은 패산으로 2경기를 시작할 때까지 기다리는 중…</span>
+            )}
+            <button type="button" onClick={() => resetSession()}>
+              방 나가기
+            </button>
+          </>
+        }
+      >
+        <ResultTable label="동풍전 최종 점수">
+          <thead>
+            <tr><th>순위</th><th>좌석</th><th>참가자</th><th>최종 점수</th><th>득실</th></tr>
+          </thead>
+          <tbody>
+            {[...room.seats]
+              .sort((a, b) => settlement.ranks[a.seat] - settlement.ranks[b.seat])
+              .map((slot) => {
+                const sc = settlement.scores[slot.seat];
+                const diff = sc - 25000;
+                return (
+                  <tr key={slot.seat} className={slot.seat === room.mySeat ? "ai-row" : ""}>
+                    <td className={`rank rank-${settlement.ranks[slot.seat]}`}>{settlement.ranks[slot.seat]}위</td>
+                    <td>{WINDS[slot.seat]}가</td>
+                    <td>{slot.name || `좌석 ${slot.seat + 1}`}</td>
+                    <td>{sc.toLocaleString()}</td>
+                    <td className={diff > 0 ? "delta-up" : diff < 0 ? "delta-down" : ""}>
+                      {diff >= 0 ? `+${diff.toLocaleString()}` : diff.toLocaleString()}
+                    </td>
+                  </tr>
+                );
+              })}
+          </tbody>
+        </ResultTable>
+        {!room.solo && (
+          <p className="muted small-text">
+            같은 좌석·25,000점·동일 국·본장 패산으로 2경기를 시작하며, 2경기에서는 자기 차례에 AI 타패 추천을 볼 수 있습니다.
+          </p>
+        )}
+      </BoardOverlay>
+    );
+  }
 
   return (
     <section className="mp-panel">
@@ -566,109 +864,95 @@ export default function Multiplayer() {
           {match.table.furiten ? " · 후리텐" : ""}
         </span>
         {streamStatus && <span className="muted small-text">{streamStatus}</span>}
-      </div>
-      {error && <div className="error">{error}</div>}
-      <div className="table">
-        <LiveSeat room={room} match={match} seat={seatAt(2)} position="top" />
-        <LiveSeat room={room} match={match} seat={seatAt(3)} position="left" />
-        <div className="center">
-          <div className="round">
-            동{match.round.kyoku}국 {match.round.honba}본장 · 공탁 {match.table.kyotaku}
-          </div>
-          <div>남은 패 {match.table.remaining}</div>
-          <div className="dora">
-            도라 표시패 {match.table.dora.map((d, i) => <Tile key={i} code={d} small />)}
-            <span className="muted">({match.table.dora.map((d) => tileName(doraOf(d))).join(", ")})</span>
-          </div>
-          {eventSummary && <div className="small-text muted">{eventSummary}</div>}
-        </div>
-        <LiveSeat room={room} match={match} seat={seatAt(1)} position="right" />
-        <LiveSeat room={room} match={match} seat={match.table.seat} position="bottom" />
-      </div>
-
-      {match.phase === "DECISIONS" && (
-        <div className="prompt">
-          {decision
-            ? (riichiMode ? "리치 선언패를 고르세요" : "행동을 선택하세요")
-            : (match.decisionSubmitted ? "선택 완료 · 다른 응답을 기다리는 중…" : "다른 참가자·AI의 차례를 기다리는 중…")}
-        </div>
-      )}
-
-      <div className="hand">
-        {match.table.hand.map((code, i) => {
-          const action = findDiscardAction(code, false);
-          return (
-            <Tile
-              key={`${code}-${i}`}
-              code={code}
-              marks={[
-                riichiMode && action && "riichi-cand",
-                !riichiMode && activeHint && code === activeHint.bestTile && "ai-best",
-              ].filter(Boolean)}
-              disabled={busy || !decision || !action}
-              onClick={() => action && withRoomPost("action", { revision: decision.revision, action: action.code })}
-            />
-          );
-        })}
-        {match.table.draw && <span className="draw-gap" />}
-        {match.table.draw && (() => {
-          const drawAction = findDiscardAction(match.table.draw, true);
-          return (
-            <Tile
-              key="draw"
-              code={match.table.draw}
-              marks={[
-                riichiMode && drawAction && "riichi-cand",
-                !riichiMode && activeHint && match.table.draw === activeHint.bestTile && "ai-best",
-              ].filter(Boolean)}
-              disabled={busy || !decision || !drawAction}
-              onClick={() => drawAction && withRoomPost("action", { revision: decision.revision, action: drawAction.code })}
-            />
-          );
-        })()}
-      </div>
-
-      {match.table.players[match.table.seat].melds.length > 0 && (
-        <div className="my-melds">
-          울기 <Melds melds={match.table.players[match.table.seat].melds} />
-        </div>
-      )}
-
-      {decision && (match.hintAllowed || riichiActions.length > 0 || specialActions.length > 0) && (
-        <div className="action-bar">
-          {match.hintAllowed && (
+        <div className="auto-toggles" role="group" aria-label="자동 행동">
+          {AUTO_OPTIONS.map(([key, label, help]) => (
             <button
+              key={key}
               type="button"
-              className="btn-hint"
-              disabled={busy || hintBusy}
-              onClick={requestHint}
+              className="toggle"
+              aria-pressed={auto[key]}
+              title={help}
+              onClick={() => toggleAuto(key)}
             >
-              {hintBusy ? "타패 추천 계산 중…" : "AI 타패 추천 보기"}
-            </button>
-          )}
-          {riichiActions.length > 0 && (
-            <button
-              type="button"
-              className={riichiMode ? "btn-riichi active" : "btn-riichi"}
-              disabled={busy}
-              onClick={() => setRiichiMode((v) => !v)}
-            >
-              {riichiMode ? "리치 선언 취소" : "리치 선언"}
-            </button>
-          )}
-          {specialActions.map((a) => (
-            <button
-              key={a.code}
-              type="button"
-              className={a.type === "TSUMO_AGARI" || a.type === "RON_AGARI" ? "btn-win" : "btn-action"}
-              disabled={busy}
-              onClick={() => withRoomPost("action", { revision: decision.revision, action: a.code })}
-            >
-              {actionLabel(a)}
+              {label}
             </button>
           ))}
         </div>
-      )}
+      </div>
+      {error && <div className="error">{error}</div>}
+
+      <div className="table-frame">
+        <GameTable
+          seats={tableSeats(room, match)}
+          center={{
+            roundLabel: `동${match.round.kyoku}국`,
+            honba: match.table.honba,
+            kyotaku: match.table.kyotaku,
+            remaining: match.table.remaining,
+            dora: match.table.dora,
+          }}
+          highlight={hoverTile}
+          lastDiscardSeat={lastEvent?.kind === "DISCARD" ? lastEvent.seat : -1}
+          flashes={flashes}
+          overlay={overlay}
+        />
+
+        <div className="hand-area">
+          <div className="hand-status">
+            {turnStatus && <span className={`turn-status ${decision ? "my-turn" : ""}`}>{turnStatus}</span>}
+            {match.table.furiten && <span className="badge furiten-badge">후리텐</span>}
+            {eventSummary && <span className="muted small-text event-summary">{eventSummary}</span>}
+          </div>
+          {decision && (match.hintAllowed || riichiActions.length > 0 || specialActions.length > 0) && (
+            <div className="action-bar">
+              {match.hintAllowed && (
+                <button
+                  type="button"
+                  className="btn-hint"
+                  disabled={busy || hintBusy}
+                  onClick={requestHint}
+                >
+                  {hintBusy ? "타패 추천 계산 중…" : "AI 타패 추천 보기"}
+                </button>
+              )}
+              <span className="action-spacer" />
+              {riichiActions.length > 0 && (
+                <button
+                  type="button"
+                  className={riichiMode ? "btn-riichi active" : "btn-riichi"}
+                  disabled={busy}
+                  onClick={() => setRiichiMode((v) => !v)}
+                >
+                  {riichiMode ? "리치 선언 취소" : "리치"}
+                </button>
+              )}
+              {specialActions.map((a) => (
+                <button
+                  key={a.code}
+                  type="button"
+                  className={actionClass(a.type)}
+                  disabled={busy}
+                  onClick={() => withRoomPost("action", { revision: decision.revision, action: a.code })}
+                >
+                  <ActionLabel action={a} />
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="hand-row">
+            <div className="hand">
+              {match.table.hand.map((code, i) => handTile(code, `${code}-${i}`, false))}
+              {match.table.draw && <span className="draw-gap" />}
+              {match.table.draw && handTile(match.table.draw, "draw", true)}
+            </div>
+            {myMelds.length > 0 && (
+              <div className="hand-melds" role="group" aria-label="내 울기">
+                <Melds melds={myMelds} highlight={hoverTile} />
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
 
       {hintError && <div className="error">{hintError}</div>}
 
@@ -697,97 +981,6 @@ export default function Multiplayer() {
             key={activeHint.revision}
             prompt={buildDiscardHintPrompt(match.table, match.round, activeHint)}
           />
-        </div>
-      )}
-
-      {match.phase === "ROUND_END" && settlement && (
-        <div className="result">
-          <div className="verdict">
-            동{settlement.round.kyoku}국 {settlement.round.honba}본장 정산 ·{" "}
-            {OUTCOME_LABELS[settlement.outcome] || settlement.outcome}
-            {settlement.abortive ? ` (${ABORTIVE_LABELS[settlement.abortive] || settlement.abortive})` : ""}
-          </div>
-          {settlement.winners.length > 0 && (
-            <p className="muted">
-              화료: {settlement.winners.map((w) => seatLabel(w, match.table.dealer, room).who).join(", ")}
-              {settlement.loser >= 0 ? ` · 방총: ${seatLabel(settlement.loser, match.table.dealer, room).who}` : ""}
-            </p>
-          )}
-          <ResultTable label="국 정산 점수">
-            <thead>
-              <tr><th>좌석</th><th>참가자</th><th>변동</th><th>점수</th><th>순위</th></tr>
-            </thead>
-            <tbody>
-              {room.seats.map((slot) => (
-                <tr key={slot.seat} className={slot.seat === room.mySeat ? "ai-row" : ""}>
-                  <td>{WINDS[slot.seat]}가</td>
-                  <td>{slot.name || `좌석 ${slot.seat + 1}`}</td>
-                  <td>{settlement.changes[slot.seat] >= 0 ? `+${settlement.changes[slot.seat].toLocaleString()}` : settlement.changes[slot.seat].toLocaleString()}</td>
-                  <td>{settlement.scores[slot.seat].toLocaleString()}</td>
-                  <td>{settlement.ranks[slot.seat]}위</td>
-                </tr>
-              ))}
-            </tbody>
-          </ResultTable>
-          <div className="mp-lobby-actions">
-            <button
-              type="button"
-              className="next"
-              disabled={busy || match.roundEndConfirmed}
-              onClick={() => withRoomPost("next-round", { kyoku: settlement.round.kyoku, honba: settlement.round.honba })}
-            >
-              {match.roundEndConfirmed ? "다른 참가자 확인 대기 중" : "다음 국 진행"}
-            </button>
-            <span className="muted">
-              확인 {match.roundEndConfirmedCount} / {match.roundEndRequiredCount}명
-            </span>
-          </div>
-        </div>
-      )}
-
-      {room.status === "MATCH_END" && settlement && (
-        <div className="result">
-          <div className="verdict good">{room.solo ? "싱글플레이 동풍전 종료" : "1경기 동풍전 종료"}</div>
-          <ResultTable label="동풍전 최종 점수">
-            <thead>
-              <tr><th>순위</th><th>좌석</th><th>참가자</th><th>최종 점수</th><th>득실</th></tr>
-            </thead>
-            <tbody>
-              {[...room.seats]
-                .sort((a, b) => settlement.ranks[a.seat] - settlement.ranks[b.seat])
-                .map((slot) => {
-                  const sc = settlement.scores[slot.seat];
-                  const diff = sc - 25000;
-                  return (
-                    <tr key={slot.seat} className={slot.seat === room.mySeat ? "ai-row" : ""}>
-                      <td>{settlement.ranks[slot.seat]}위</td>
-                      <td>{WINDS[slot.seat]}가</td>
-                      <td>{slot.name || `좌석 ${slot.seat + 1}`}</td>
-                      <td>{sc.toLocaleString()}</td>
-                      <td>{diff >= 0 ? `+${diff.toLocaleString()}` : diff.toLocaleString()}</td>
-                    </tr>
-                  );
-                })}
-            </tbody>
-          </ResultTable>
-          {!room.solo && (
-            <p className="muted small-text">
-              같은 좌석·25,000점·동일 국·본장 패산으로 2경기를 시작하며, 2경기에서는 자기 차례에 AI 타패 추천을 볼 수 있습니다.
-            </p>
-          )}
-          <div className="mp-lobby-actions">
-            {room.canStartReplay && (
-              <button type="button" className="btn-start" disabled={busy} onClick={() => withRoomPost("replay")}>
-                같은 패산으로 2경기 시작
-              </button>
-            )}
-            {!room.solo && !room.canStartReplay && (
-              <span className="muted">방장이 같은 패산으로 2경기를 시작할 때까지 기다리는 중…</span>
-            )}
-            <button type="button" onClick={() => resetSession()}>
-              방 나가기
-            </button>
-          </div>
         </div>
       )}
 

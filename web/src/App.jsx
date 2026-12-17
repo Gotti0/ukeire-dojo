@@ -1,15 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { isMuted, playDiscard, setMuted } from "./discardFx.js";
 import Explanation from "./Explanation.jsx";
+import GameTable, { POSITIONS, RELATIVE, WINDS } from "./GameTable.jsx";
 import HelpPage from "./HelpPage.jsx";
 import Multiplayer from "./Multiplayer.jsx";
 import ResultTable from "./ResultTable.jsx";
 import { Melds, Tile } from "./TileView.jsx";
-import { doraOf, sortTiles, tileName, tileType } from "./tiles.js";
+import { sortTiles, tileName, tileType } from "./tiles.js";
 
-const WINDS = "동남서북";
 const ROUND_WIND = { E: "동", S: "남", W: "서", N: "북" };
-const RELATIVE = ["나", "하가", "대면", "상가"];
 const REPO_URL = "https://github.com/Gotti0/ukeire-dojo";
 
 const DEFAULT_FILTERS = { minLoss: "0.01", disagree: "mix", oppRiichi: "any", menzen: "any", adaptive: "1" };
@@ -19,60 +18,39 @@ const PRACTICE_LABELS = {
   closed_hand: "문전 손",
 };
 
-function Seat({ problem, seat, position }) {
-  const player = problem.players[seat];
-  const wind = WINDS[(seat - problem.dealer + 4) % 4];
-  return (
-    <div className={`seat seat-${position}`}>
-      <div className="seat-label">
-        <b>{RELATIVE[(seat - problem.seat + 4) % 4]}</b> {wind}가 · {player.score.toLocaleString()}점
-        {player.riichi && <span className="badge riichi">리치</span>}
-      </div>
-      <div className="river">
-        {player.river.map((t, i) => (
-          <Tile key={i} code={t.tile} small dim={t.called} sideways={t.riichi} marks={t.tsumogiri ? ["tsumogiri"] : []} />
-        ))}
-      </div>
-      {player.melds.length > 0 && <Melds melds={player.melds} />}
-    </div>
-  );
+// 문제에는 상대 손패 수가 없다. 출제 시점은 내 판단이라 상대는 모두 쯔모 전이므로 13장에서 울기 한 번당 3장을 뺀다.
+function trainerSeats(problem) {
+  return POSITIONS.map((position, offset) => {
+    const seat = (problem.seat + offset) % 4;
+    const player = problem.players[seat];
+    return {
+      position,
+      seat,
+      rel: RELATIVE[offset],
+      wind: WINDS[(seat - problem.dealer + 4) % 4],
+      name: null,
+      score: player.score,
+      riichi: player.riichi,
+      doubleRiichi: false,
+      river: player.river,
+      melds: player.melds,
+      concealed: 13 - 3 * player.melds.length,
+      active: offset === 0,
+      badges: null,
+    };
+  });
 }
 
-function TableView({ problem }) {
-  const seatAt = (offset) => (problem.seat + offset) % 4;
-  return (
-    <div className="table">
-      <Seat problem={problem} seat={seatAt(2)} position="top" />
-      <Seat problem={problem} seat={seatAt(3)} position="left" />
-      <div className="center">
-        <div className="round">
-          {ROUND_WIND[problem.round[0]]}
-          {problem.round[1]}국 {problem.honba}본장 · 공탁 {problem.kyotaku}
-        </div>
-        <div>
-          {problem.junme}순째 · 남은 패 {problem.remaining}
-        </div>
-        <div className="dora">
-          도라 표시패 {problem.dora.map((d, i) => <Tile key={i} code={d} small />)}
-          <span className="muted">(도라 {problem.dora.map((d) => tileName(doraOf(d))).join(", ")})</span>
-        </div>
-      </div>
-      <Seat problem={problem} seat={seatAt(1)} position="right" />
-      <Seat problem={problem} seat={problem.seat} position="bottom" />
-    </div>
-  );
-}
-
-function Hand({ problem, result, onDiscard, busy }) {
+function Hand({ problem, result, onDiscard, onHover, busy }) {
   const legal = new Set(problem.legal);
   const marksFor = (code) => {
-    if (!result) return [];
+    if (!result) return [!legal.has(tileType(code)) && "blocked"];
     const type = tileType(code);
     return [
       type === result.tile && "chosen",
       type === result.ai_best && "ai-best",
       result.eff_best.includes(type) && "eff-best",
-    ].filter(Boolean);
+    ];
   };
   const tileButton = (code, key) => (
     <Tile
@@ -80,6 +58,7 @@ function Hand({ problem, result, onDiscard, busy }) {
       code={code}
       marks={marksFor(code)}
       disabled={busy || Boolean(result) || !legal.has(tileType(code))}
+      onHover={onHover}
       onClick={() => onDiscard(code)}
     />
   );
@@ -224,6 +203,7 @@ export default function App() {
   const [score, setScore] = useState({ solved: 0, aiMatch: 0, lossSum: 0 });
   const [practice, setPractice] = useState(null);
   const [muted, setMutedState] = useState(isMuted);
+  const [hoverTile, setHoverTile] = useState(null);
 
   useEffect(() => {
     const readPage = () => {
@@ -250,6 +230,7 @@ export default function App() {
     setBusy(true);
     setError(null);
     setResult(null);
+    setHoverTile(null);
     const query = new URLSearchParams({
       min_loss: filters.minLoss,
       disagree: filters.disagree,
@@ -376,14 +357,34 @@ export default function App() {
             {error && <div className="error">{error}</div>}
             {problem && (
               <>
-                <TableView problem={problem} />
-                <div className="prompt">{result ? "결과" : "무엇을 버릴까요?"}</div>
-                <Hand problem={problem} result={result} onDiscard={discard} busy={busy} />
-                {problem.players[problem.seat].melds.length > 0 && (
-                  <div className="my-melds">
-                    울기 <Melds melds={problem.players[problem.seat].melds} />
+                <div className="table-frame">
+                  <GameTable
+                    seats={trainerSeats(problem)}
+                    center={{
+                      roundLabel: `${ROUND_WIND[problem.round[0]]}${problem.round[1]}국`,
+                      honba: problem.honba,
+                      kyotaku: problem.kyotaku,
+                      remaining: problem.remaining,
+                      junme: problem.junme,
+                      dora: problem.dora,
+                    }}
+                    highlight={hoverTile}
+                  />
+                  <div className="hand-area">
+                    <div className="hand-status">
+                      <span className={`turn-status ${result ? "" : "my-turn"}`}>{result ? "결과" : "무엇을 버릴까요?"}</span>
+                      {!result && <span className="muted small-text hover-tip">패에 마우스를 올리면 탁자 위 같은 패가 강조됩니다.</span>}
+                    </div>
+                    <div className="hand-row">
+                      <Hand problem={problem} result={result} onDiscard={discard} onHover={setHoverTile} busy={busy} />
+                      {problem.players[problem.seat].melds.length > 0 && (
+                        <div className="hand-melds" role="group" aria-label="내 울기">
+                          <Melds melds={problem.players[problem.seat].melds} highlight={hoverTile} />
+                        </div>
+                      )}
+                    </div>
                   </div>
-                )}
+                </div>
                 {result && <Result problem={problem} result={result} onNext={load} />}
               </>
             )}

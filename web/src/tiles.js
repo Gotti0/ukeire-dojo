@@ -10,6 +10,7 @@ export function tileImage(code) {
 }
 
 export function tileName(code) {
+  if (code === "back") return "뒷면";
   if (HONOR_NAMES[code]) return HONOR_NAMES[code];
   return `${code.endsWith("r") ? "적" : ""}${code[0]}${SUITS[code[1]]}`;
 }
