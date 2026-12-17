@@ -36,7 +36,7 @@ export default function HelpPage({ onNavigate }) {
           <ol>
             <li><strong>동풍전 멀티플레이</strong>에서 이름을 입력하고 <strong>새 방 만들기</strong>를 누릅니다.</li>
             <li><strong>동풍전 시작</strong>을 누르면 AI 3명과 한 경기를 치릅니다.</li>
-            <li>첫 타패 차례부터 <strong>AI 타패 추천 보기</strong>를 누를 수 있습니다.</li>
+            <li>첫 타패 차례부터 <strong>AI 타패 추천 보기</strong>를 누를 수 있습니다. 치·퐁·깡·론을 물어볼 때는 <strong>AI 추천 보기</strong>로 패스를 포함한 선택지별 손실을 볼 수 있습니다.</li>
           </ol>
           <p>한 국이 끝나면 <strong>다음 국 진행</strong>을 누릅니다. 경기 종료 후 최종 점수와 순위가 표시됩니다.</p>
         </section>

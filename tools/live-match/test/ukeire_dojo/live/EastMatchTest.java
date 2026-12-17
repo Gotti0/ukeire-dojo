@@ -24,7 +24,7 @@ public final class EastMatchTest {
     preservesRoundsAcrossDifferentPaths();
     settlesEastFourAndBust();
     hostsSeatIsolatedScriptedMatch();
-    evaluatesDiscardHintsInBothMatches();
+    evaluatesDecisionHintsInBothMatches();
     System.out.println("EastMatchTest: 5 checks passed");
   }
 
@@ -228,12 +228,12 @@ public final class EastMatchTest {
   }
 
   @SuppressWarnings("unchecked")
-  private static void evaluatesDiscardHintsInBothMatches() {
+  private static void evaluatesDecisionHintsInBothMatches() {
     var host = LiveMatchHost.scripted();
     var created = (Map<String, Object>) host.handle(JsonParser.parseString(
         "{\"cmd\":\"create_series\",\"roomId\":\"ROOM02\"}").getAsJsonObject());
     var firstHint = (Map<String, Object>) host.handle(JsonParser.parseString(
-        "{\"cmd\":\"discard_hint\",\"roomId\":\"ROOM02\",\"seat\":0,\"matchIndex\":1}").getAsJsonObject());
+        "{\"cmd\":\"decision_hint\",\"roomId\":\"ROOM02\",\"seat\":0,\"matchIndex\":1}").getAsJsonObject());
     equal(1, firstHint.get("matchNumber"), "first hint match number");
     // 1경기 완료 전에는 2경기를 시작할 수 없다.
     expect(IllegalStateException.class, () -> host.handle(JsonParser.parseString(
@@ -243,8 +243,9 @@ public final class EastMatchTest {
         "{\"cmd\":\"seat_state\",\"roomId\":\"ROOM02\",\"seat\":0,\"matchIndex\":1}").getAsJsonObject());
     var firstTable0 = (Map<String, Object>) firstSeat0.get("table");
 
-    // 1경기 완주
+    // 1경기 완주. 도중에 처음 나온 울기 판단에서 추천을 한 번 확인한다.
     int steps = 0;
+    boolean callHintChecked = false;
     Map<String, Object> pending = created;
     while (!"MATCH_END".equals(pending.get("phase"))) {
       if ("ROUND_END".equals(pending.get("phase"))) {
@@ -258,6 +259,9 @@ public final class EastMatchTest {
       var actions = new StringBuilder("{");
       for (int i = 0; i < seats.size(); i++) {
         int s = seats.get(i);
+        if (!callHintChecked) {
+          callHintChecked = checksCallHint(host, s);
+        }
         var choice = (Map<String, Object>) host.handle(JsonParser.parseString(
             String.format("{\"cmd\":\"ai_choice\",\"roomId\":\"ROOM02\",\"matchIndex\":1,\"seat\":%d}", s)).getAsJsonObject());
         if (i > 0) actions.append(',');
@@ -270,6 +274,7 @@ public final class EastMatchTest {
       steps++;
       check(steps < 5000, "first match did not terminate");
     }
+    check(callHintChecked, "first match never offered a call decision");
 
     // 2경기 시작 및 초기 국면·점수·배패·도라 일치 검증
     var replayPending = (Map<String, Object>) host.handle(JsonParser.parseString(
@@ -288,13 +293,13 @@ public final class EastMatchTest {
 
     // 2경기 동가 차례 추천 검증 및 상태 불변 확인
     var hint = (Map<String, Object>) host.handle(JsonParser.parseString(
-        "{\"cmd\":\"discard_hint\",\"roomId\":\"ROOM02\",\"seat\":0,\"matchIndex\":2}").getAsJsonObject());
+        "{\"cmd\":\"decision_hint\",\"roomId\":\"ROOM02\",\"seat\":0,\"matchIndex\":2}").getAsJsonObject());
     equal(2, hint.get("matchNumber"), "hint matchNumber differed");
     equal(replaySeat0.get("revision"), hint.get("revision"), "hint revision differed");
     var candidates = (List<Map<String, Object>>) hint.get("candidates");
     check(!candidates.isEmpty(), "hint candidates empty");
     equal(0.0, candidates.getFirst().get("loss"), "best candidate loss must be 0.0");
-    equal(candidates.getFirst().get("tile"), hint.get("bestTile"), "bestTile must match first candidate");
+    equal(candidates.getFirst(), hint.get("best"), "best must match first candidate");
     for (var c : candidates) {
       double loss = ((Number) c.get("loss")).doubleValue();
       double val = ((Number) c.get("value")).doubleValue();
@@ -302,12 +307,34 @@ public final class EastMatchTest {
     }
     var replayAfterHint = (Map<String, Object>) host.handle(JsonParser.parseString(
         "{\"cmd\":\"seat_state\",\"roomId\":\"ROOM02\",\"seat\":0,\"matchIndex\":2}").getAsJsonObject());
-    equal(replaySeat0, replayAfterHint, "discard_hint mutated seat_state");
+    equal(replaySeat0, replayAfterHint, "decision_hint mutated seat_state");
 
     // 대기 좌석의 추천 요청은 거부
     expect(IllegalStateException.class, () -> host.handle(JsonParser.parseString(
-        "{\"cmd\":\"discard_hint\",\"roomId\":\"ROOM02\",\"seat\":1,\"matchIndex\":2}").getAsJsonObject()));
+        "{\"cmd\":\"decision_hint\",\"roomId\":\"ROOM02\",\"seat\":1,\"matchIndex\":2}").getAsJsonObject()));
     host.handle(JsonParser.parseString("{\"cmd\":\"delete_series\",\"roomId\":\"ROOM02\"}").getAsJsonObject());
+  }
+
+  /** 이 좌석이 타패 없이 울기·론·패스만 고르는 판단 중이면 추천이 모든 합법 행동을 평가하는지 확인한다. */
+  @SuppressWarnings("unchecked")
+  private static boolean checksCallHint(LiveMatchHost host, int seat) {
+    var view = (Map<String, Object>) host.handle(JsonParser.parseString(String.format(
+        "{\"cmd\":\"seat_state\",\"roomId\":\"ROOM02\",\"seat\":%d,\"matchIndex\":1}", seat)).getAsJsonObject());
+    var decision = (Map<String, Object>) view.get("decision");
+    if (decision == null) return false;
+    var actions = (List<Map<String, Object>>) decision.get("actions");
+    if (actions.size() < 2 || actions.stream().anyMatch(a -> "DAHAI".equals(a.get("type")))) return false;
+    var hint = (Map<String, Object>) host.handle(JsonParser.parseString(String.format(
+        "{\"cmd\":\"decision_hint\",\"roomId\":\"ROOM02\",\"seat\":%d,\"matchIndex\":1}", seat)).getAsJsonObject());
+    var candidates = (List<Map<String, Object>>) hint.get("candidates");
+    equal(
+        actions.stream().map(a -> a.get("code")).collect(java.util.stream.Collectors.toSet()),
+        candidates.stream().map(c -> c.get("code")).collect(java.util.stream.Collectors.toSet()),
+        "call hint must score every legal action");
+    check(candidates.stream().anyMatch(c -> "PASS".equals(c.get("type"))), "call hint must include PASS");
+    equal(0.0, candidates.getFirst().get("loss"), "best call candidate loss must be 0.0");
+    equal(candidates.getFirst(), hint.get("best"), "best must match first call candidate");
+    return true;
   }
 
   private static EastMatch.Settlement settle(RoundStart start, RoundOutcome result) {

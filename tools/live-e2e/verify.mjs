@@ -114,7 +114,8 @@ async function stepPage(page, { actionTimes = null, hintTimes = null, requestHin
     return true;
   }
   if (requestHints && (!hintTargetCount || (hintTimes && hintTimes.length < hintTargetCount))) {
-    const hintBtn = page.getByRole("button", { name: "AI 타패 추천 보기" });
+    // 타패 차례와 울기·론 판단 모두 같은 추천 버튼(.btn-hint)을 쓴다.
+    const hintBtn = page.locator(".action-bar .btn-hint");
     if ((await hintBtn.isVisible().catch(() => false)) && (await hintBtn.isEnabled().catch(() => false))) {
       const hasPanel = (await page.locator(".hint-panel").count()) > 0;
       if (!hasPanel) {
@@ -291,7 +292,7 @@ async function runScenarioA(browser, baseUrl) {
     await pageA.getByRole("status").filter({ hasText: "프롬프트를 복사했습니다" }).waitFor();
     const copiedPrompt = await pageA.evaluate(() => navigator.clipboard.readText());
     assert.match(copiedPrompt, /동1국 0본장/);
-    assert.match(copiedPrompt, /\| 타패 \| AI 손실 \|/);
+    assert.match(copiedPrompt, /\| 선택지 \| AI 손실 \|/);
     assert.equal(await pageB.getByRole("button", { name: "AI 해설 프롬프트 복사" }).count(), 0);
 
     let delayedOnce = false;
