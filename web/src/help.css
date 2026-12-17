@@ -42,7 +42,7 @@
 
 .help-guides h3,
 .help-questions h3 {
-  color: var(--felt-dark);
+  color: #8fd9b8;
   font-size: 1.15rem;
 }
 
@@ -87,7 +87,7 @@
 
 .help-questions summary:hover,
 .help-questions details[open] > summary {
-  color: #206bc4;
+  color: var(--ai);
 }
 
 .help-questions summary:focus-visible {
