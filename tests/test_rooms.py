@@ -333,9 +333,9 @@ def test_replay_same_wall_hints_and_series_comparison(live_server):
     legal_dahai = {a["tile"] for a in replay_start["match"]["decision"]["actions"] if a["type"] == "DAHAI"}
     st, hint = req_json(f"{base}/api/rooms/{room_code}/hint", method="POST", token=players[0], body={"revision": rev2})
     assert st == 200 and hint["revision"] == rev2
-    assert hint["bestTile"] in legal_dahai
+    assert hint["best"] == hint["candidates"][0]
     assert hint["candidates"][0]["loss"] == 0.0
-    assert {c["tile"] for c in hint["candidates"]} == legal_dahai
+    assert {c["tile"] for c in hint["candidates"] if c["type"] == "DAHAI"} == legal_dahai
     # 추천 호출이 방 버전이나 상대 상태를 바꾸지 않는다.
     _, p1_state = req_json(f"{base}/api/rooms/{room_code}", token=players[1])
     assert p1_state["version"] == replay_start["version"]
@@ -376,6 +376,39 @@ def test_solo_gets_hints_from_first_turn_and_finishes_after_one_match(live_serve
     assert st == 403
     st, _ = req_json(f"{room_url}/hint", method="POST", token=token, body={"revision": revision})
     assert st == 409
+
+
+def test_call_decision_hint_scores_every_legal_action(live_server):
+    base, _ = live_server
+    _, host = req_json(f"{base}/api/rooms", method="POST", body={"name": "솔로"})
+    room_url = f"{base}/api/rooms/{host['roomCode']}"
+    token = host["token"]
+    req_json(f"{room_url}/start", method="POST", token=token, body={})
+
+    for _ in range(4000):
+        state = req_json(room_url, token=token)[1]
+        assert state["status"] == "PLAYING", "한 경기 동안 울기 판단이 한 번도 나오지 않았습니다"
+        m = state["match"]
+        if m["phase"] == "ROUND_END":
+            req_json(f"{room_url}/next-round", method="POST", token=token, body=m["round"])
+            continue
+        d = m["decision"]
+        if d is None:
+            continue
+        types = {a["type"] for a in d["actions"]}
+        if "DAHAI" not in types and "PASS" in types and len(d["actions"]) >= 2:
+            assert m["hintAllowed"] is True
+            st, hint = req_json(f"{room_url}/hint", method="POST", token=token, body={"revision": d["revision"]})
+            assert st == 200 and hint["revision"] == d["revision"]
+            assert {c["code"] for c in hint["candidates"]} == {a["code"] for a in d["actions"]}
+            assert hint["best"] == hint["candidates"][0] and hint["best"]["loss"] == 0.0
+            losses = [c["loss"] for c in hint["candidates"]]
+            assert losses == sorted(losses) and all(loss >= 0.0 for loss in losses)
+            return
+        chosen = next((a for a in d["actions"] if a["type"] in ("TSUMO_AGARI", "RON_AGARI")), None)
+        chosen = chosen or next((a for a in d["actions"] if a["type"] in ("DAHAI", "PASS")), d["actions"][0])
+        assert req_json(f"{room_url}/action", method="POST", token=token, body={"revision": d["revision"], "action": chosen["code"]})[0] == 200
+    pytest.fail("울기 판단을 찾기 전에 반복 한도를 넘었습니다")
 
 
 def test_replay_starts_with_ai_takeover_for_disconnected_player(live_server):
@@ -513,7 +546,7 @@ def test_real_prism_gpu_room_play(tmp_path):
         # 2경기 시작 후 실제 Prism GPU 모델로 타패 추천 후보 가치·손실 검증
         replay = manager.start_replay(code, p0["token"])
         assert replay["matchNumber"] == 2 and replay["match"]["hintAllowed"] is True
-        hint = manager.get_discard_hint(code, p0["token"], revision=replay["match"]["decision"]["revision"])
+        hint = manager.get_hint(code, p0["token"], revision=replay["match"]["decision"]["revision"])
         assert hint["candidates"] and hint["candidates"][0]["loss"] == 0.0
         assert all(c["loss"] >= 0.0 for c in hint["candidates"])
     finally:

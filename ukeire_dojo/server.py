@@ -449,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, self.rooms.start_replay(code, token))
             elif action == "hint":
                 revision = int(body["revision"]) if body.get("revision") is not None else None
-                self._send_json(HTTPStatus.OK, self.rooms.get_discard_hint(code, token, revision=revision))
+                self._send_json(HTTPStatus.OK, self.rooms.get_hint(code, token, revision=revision))
             elif action == "action":
                 self._send_json(
                     HTTPStatus.OK,

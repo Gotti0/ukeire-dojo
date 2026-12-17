@@ -7,6 +7,7 @@ const MELD_LABELS = {
   CHI: "치",
   PON: "퐁",
   MINKAN: "대명깡",
+  DAIMINKAN: "대명깡",
   ANKAN: "안깡",
   KAKAN: "가깡",
 };
@@ -39,11 +40,11 @@ function rowNotes(row, result) {
   return tags.join(", ") || "—";
 }
 
-function formatTableContext(table) {
+function formatTableContext(table, noDrawText = "울기 직후 타패(쯔모 없음)") {
   const doraIndicators = table.dora.map(fmtTile).join(", ");
   const actualDora = table.dora.map((d) => fmtTile(doraOf(d))).join(", ");
   const handList = sortTiles(table.hand).join(" ");
-  const drawText = table.draw ? `쯔모: ${fmtTile(table.draw)}` : "울기 직후 타패(쯔모 없음)";
+  const drawText = table.draw ? `쯔모: ${fmtTile(table.draw)}` : noDrawText;
 
   const playerLines = [0, 1, 2, 3].map((offset) => {
     const seat = (table.seat + offset) % 4;
@@ -121,25 +122,72 @@ export function buildExplanationPrompt(problem, result) {
   ].join("\n");
 }
 
-export function buildDiscardHintPrompt(table, round, hint) {
+const HINT_ACTION_LABELS = {
+  TSUMO_AGARI: "쯔모 화료",
+  RON_AGARI: "론",
+  PASS: "패스",
+  KYUSHU_KYUHAI: "구종구패",
+  DAIMINKAN: "대명깡",
+  ANKAN: "암깡",
+  KAKAN: "가깡",
+};
+
+function fmtHintAction(action) {
+  switch (action.type) {
+    case "DAHAI":
+      return fmtTile(action.tile);
+    case "RIICHI_DAHAI":
+      return `리치 선언 + ${fmtTile(action.tile)}`;
+    // 서버는 울 패를 적5 표시 없이 보내므로, 울 패는 "직전 타패" 줄에 맡기고 손에서 내는 패만 적는다.
+    case "CHI":
+      return `치 ${action.consumed.map(fmtTile).join("+")}`;
+    case "PON":
+      return action.red ? "퐁(적5 사용)" : "퐁";
+    case "DAIMINKAN":
+      return "대명깡";
+    case "ANKAN":
+    case "KAKAN":
+      return `${HINT_ACTION_LABELS[action.type]} ${fmtTile(action.tile)}`;
+    default:
+      return HINT_ACTION_LABELS[action.type] || action.type;
+  }
+}
+
+/** 상대 타패나 가깡에 울기·론·패스로 답하는 판단이면, 무엇에 답하는지 한 줄로 적는다. */
+function respondingLine(table) {
+  const ev = table.lastEvent;
+  if (!ev || ev.seat < 0 || !ev.tile || (ev.kind !== "DISCARD" && ev.kind !== "KAN")) return null;
+  const wind = WINDS[(ev.seat - table.dealer + 4) % 4];
+  const who = `${RELATIVE[(ev.seat - table.seat + 4) % 4]}(${wind}가)`;
+  return `- 직전 ${ev.kind === "DISCARD" ? "타패" : "깡"}: ${who}의 ${fmtTile(ev.tile)}`;
+}
+
+export function buildHintPrompt(table, round, hint) {
+  const discardTurn = hint.candidates.some((c) => c.type === "DAHAI" || c.type === "RIICHI_DAHAI");
+  const responding = discardTurn ? null : respondingLine(table);
   return [
     "당신은 4인 리치 마작 동풍전의 전략 해설가입니다.",
-    "타패를 고르기 전 국면입니다. 아래에 제공된 국면과 후보별 AI 손실을 근거로 한국어로 설명해 주세요.",
-    "AI 손실은 후보 타패 중 최고 평가값과의 차이입니다. 방총 확률로 해석하지 마세요.",
+    discardTurn
+      ? "타패를 고르기 전 국면입니다. 아래에 제공된 국면과 선택지별 AI 손실을 근거로 한국어로 설명해 주세요."
+      : "상대의 패에 울기·론·패스 중 하나로 답하기 전 국면입니다. 아래에 제공된 국면과 선택지별 AI 손실을 근거로 한국어로 설명해 주세요.",
+    "AI 손실은 이 국면의 합법 선택지 중 최고 평가값과의 차이입니다. 방총 확률로 해석하지 마세요.",
     "상대 손패와 패산 순서는 추정으로만 다루고, 제공되지 않은 수치는 단정하지 마세요.",
     "패 표기: m=만, p=통, s=삭, r=적5, E/S/W/N=동/남/서/북, P/F/C=백/발/중.",
     "",
     "## 국면 정보",
     `- 장/국: 동${round.kyoku}국 ${round.honba}본장 · 공탁 ${table.kyotaku}개 · 남은 패 ${table.remaining}장`,
-    ...formatTableContext(table),
+    ...(responding ? [responding] : []),
+    ...formatTableContext(table, discardTurn ? undefined : "쯔모 없음(상대 패에 대한 선택)"),
     "",
-    `## AI 추천 타패: ${fmtTile(hint.bestTile)}`,
-    "| 타패 | AI 손실 |",
+    `## AI 추천: ${fmtHintAction(hint.best)}`,
+    "| 선택지 | AI 손실 |",
     "| --- | ---: |",
-    ...hint.candidates.map(({ tile, loss }) => `| ${fmtTile(tile)} | ${fmtLoss(loss)} |`),
+    ...hint.candidates.map((c) => `| ${fmtHintAction(c)} | ${fmtLoss(c.loss)} |`),
     "",
     "## 질문",
-    "추천 타패와 다른 상위 후보의 장단점을 패효율, 타점, 수비, 점수 상황 중 이 국면에 중요한 관점에서 비교해 주세요.",
-    "평가가 비슷한 후보가 있다면 어떤 판단 기준으로 고를 수 있는지 알려 주세요.",
+    discardTurn
+      ? "추천 선택과 다른 상위 선택지의 장단점을 패효율, 타점, 수비, 점수 상황 중 이 국면에 중요한 관점에서 비교해 주세요."
+      : "추천 선택과 다른 선택지(울기·론·패스)의 장단점을 손 진행 속도, 타점, 수비, 점수 상황 중 이 국면에 중요한 관점에서 비교해 주세요.",
+    "평가가 비슷한 선택지가 있다면 어떤 판단 기준으로 고를 수 있는지 알려 주세요.",
   ].join("\n");
 }

@@ -770,6 +770,7 @@ a {
 .action-bar .btn-pass { background: #3b4845; }
 .action-bar .btn-riichi { background: linear-gradient(#f7c052, #d98b12); color: #2a1800; }
 .action-bar .btn-riichi.active { box-shadow: 0 0 0 3px #ffe08a, 0 4px 0 rgb(0 0 0 / 35%); }
+.action-bar button.ai-best { box-shadow: 0 0 0 3px var(--ai), 0 0 16px var(--ai), 0 4px 0 rgb(0 0 0 / 35%); }
 
 .action-bar .btn-hint {
   min-height: 40px;

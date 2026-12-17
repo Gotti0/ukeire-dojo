@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import GameTable, { POSITIONS, RELATIVE, WINDS } from "./GameTable.jsx";
 import PromptCopy from "./PromptCopy.jsx";
-import { buildDiscardHintPrompt } from "./prompt.js";
+import { buildHintPrompt } from "./prompt.js";
 import ResultTable from "./ResultTable.jsx";
 import { Melds, Tile } from "./TileView.jsx";
 import { playDiscard } from "./discardFx.js";
@@ -172,6 +172,18 @@ function tableSeats(room, match) {
 
 function ActionLabel({ action }) {
   switch (action.type) {
+    case "DAHAI":
+      return (
+        <>
+          <Tile code={action.tile} small /> {tileName(action.tile)}
+        </>
+      );
+    case "RIICHI_DAHAI":
+      return (
+        <>
+          리치 <Tile code={action.tile} small /> {tileName(action.tile)}
+        </>
+      );
     case "TSUMO_AGARI":
       return "쯔모 화료";
     case "RON_AGARI":
@@ -548,7 +560,7 @@ export default function Multiplayer() {
       }
     } catch (err) {
       if (!controller.signal.aborted && currentRevRef.current === requestedRev) {
-        setHintError(err.message || "타패 추천을 불러오지 못했습니다.");
+        setHintError(err.message || "AI 추천을 불러오지 못했습니다.");
       }
     } finally {
       if (hintControllerRef.current === controller) {
@@ -705,6 +717,12 @@ export default function Multiplayer() {
   const eventSummary = lastEventText(match, room);
   const settlement = match.settlement;
   const activeHint = decision && hintState && hintState.revision === decision.revision ? hintState : null;
+  const bestAction = activeHint?.best ?? null;
+  // 리치 모드에서 일반 타패를 강조하면 "이 패로 리치하라"로 읽히므로, 그때는 리치 타패가 최선일 때만 강조한다.
+  const bestDiscardTile =
+    bestAction && (riichiMode ? bestAction.type === "RIICHI_DAHAI" : ["DAHAI", "RIICHI_DAHAI"].includes(bestAction.type))
+      ? bestAction.tile
+      : null;
   const firstResult = room.firstMatchResult;
   const secondResult = room.secondMatchResult;
   const lastEvent = match.table.lastEvent;
@@ -718,7 +736,7 @@ export default function Multiplayer() {
         code={code}
         marks={[
           riichiMode && action && "riichi-cand",
-          !riichiMode && activeHint && code === activeHint.bestTile && "ai-best",
+          code === bestDiscardTile && "ai-best",
           discardTurn && !action && "blocked",
         ]}
         disabled={busy || !decision || !action}
@@ -912,14 +930,14 @@ export default function Multiplayer() {
                   disabled={busy || hintBusy}
                   onClick={requestHint}
                 >
-                  {hintBusy ? "타패 추천 계산 중…" : "AI 타패 추천 보기"}
+                  {hintBusy ? "추천 계산 중…" : dahaiActions.length > 0 ? "AI 타패 추천 보기" : "AI 추천 보기"}
                 </button>
               )}
               <span className="action-spacer" />
               {riichiActions.length > 0 && (
                 <button
                   type="button"
-                  className={riichiMode ? "btn-riichi active" : "btn-riichi"}
+                  className={["btn-riichi", riichiMode && "active", bestAction?.type === "RIICHI_DAHAI" && "ai-best"].filter(Boolean).join(" ")}
                   disabled={busy}
                   onClick={() => setRiichiMode((v) => !v)}
                 >
@@ -930,7 +948,7 @@ export default function Multiplayer() {
                 <button
                   key={a.code}
                   type="button"
-                  className={actionClass(a.type)}
+                  className={[actionClass(a.type), bestAction?.code === a.code && "ai-best"].filter(Boolean).join(" ")}
                   disabled={busy}
                   onClick={() => withRoomPost("action", { revision: decision.revision, action: a.code })}
                 >
@@ -959,19 +977,19 @@ export default function Multiplayer() {
       {activeHint && (
         <div className="hint-panel">
           <div className="verdict">
-            AI 추천 타패: <Tile code={activeHint.bestTile} small /> {tileName(activeHint.bestTile)}
+            AI 추천: <ActionLabel action={bestAction} />
           </div>
           <p className="muted small-text">
-            최종 타패는 손패에서 직접 선택합니다. 손실이 0.000에 가까울수록 AI 최선과 같습니다.
+            최종 선택은 직접 합니다. 손실이 0.000에 가까울수록 AI 최선과 같습니다.
           </p>
           <table>
             <thead>
-              <tr><th>버릴 패</th><th>AI 손실</th></tr>
+              <tr><th>선택지</th><th>AI 손실</th></tr>
             </thead>
             <tbody>
               {activeHint.candidates.map((row) => (
-                <tr key={row.tile} className={row.tile === activeHint.bestTile ? "ai-row" : ""}>
-                  <td><Tile code={row.tile} small /> {tileName(row.tile)}</td>
+                <tr key={row.code} className={row.code === bestAction.code ? "ai-row" : ""}>
+                  <td><ActionLabel action={row} /></td>
                   <td>{row.loss.toFixed(3)}</td>
                 </tr>
               ))}
@@ -979,7 +997,7 @@ export default function Multiplayer() {
           </table>
           <PromptCopy
             key={activeHint.revision}
-            prompt={buildDiscardHintPrompt(match.table, match.round, activeHint)}
+            prompt={buildHintPrompt(match.table, match.round, activeHint)}
           />
         </div>
       )}

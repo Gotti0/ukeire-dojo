@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildDiscardHintPrompt, buildExplanationPrompt } from "./prompt.js";
+import { buildExplanationPrompt, buildHintPrompt } from "./prompt.js";
 
 function makeProblem(overrides = {}) {
   return {
@@ -117,21 +117,48 @@ test("handles post-call discard (draw=null) and empty waits", () => {
   assert.match(prompt, /\| 5삭\(5s\) \| 0\.120 \| — \| 2 \| 12 \| — \| — \|/);
 });
 
-test("live hint explains the current East round using only the visible table and discard losses", () => {
+test("live hint explains the current East round using only the visible table and decision losses", () => {
   const table = makeProblem({ draw: null, hiddenWall: ["SECRET"], roomToken: "PRIVATE" });
   const round = { kyoku: 3, honba: 2 };
+  const best = { type: "DAHAI", tile: "5mr", loss: 0 };
   const hint = {
-    bestTile: "5mr",
-    candidates: [{ tile: "5mr", loss: 0 }, { tile: "E", loss: 0.0246 }],
+    best,
+    candidates: [best, { type: "RIICHI_DAHAI", tile: "E", loss: 0.0113 }, { type: "DAHAI", tile: "E", loss: 0.0246 }],
   };
 
-  const prompt = buildDiscardHintPrompt(table, round, hint);
+  const prompt = buildHintPrompt(table, round, hint);
 
   assert.match(prompt, /동풍전/);
+  assert.match(prompt, /타패를 고르기 전 국면/);
   assert.match(prompt, /동3국 2본장 · 공탁 1개 · 남은 패 41장/);
   assert.match(prompt, /울기 직후 타패/);
   assert.match(prompt, /하가\(동가\).*리치 중/);
-  assert.match(prompt, /AI 추천 타패: 적5만\(5mr\)/);
+  assert.match(prompt, /AI 추천: 적5만\(5mr\)/);
+  assert.match(prompt, /\| 선택지 \| AI 손실 \|/);
+  assert.match(prompt, /\| 리치 선언 \+ 동\(E\) \| 0\.011 \|/);
   assert.match(prompt, /\| 동\(E\) \| 0\.025 \|/);
-  assert.doesNotMatch(prompt, /반장전|내 선택|효율 최선|SECRET|PRIVATE|undefined/);
+  assert.doesNotMatch(prompt, /반장전|내 선택|효율 최선|직전 타패|SECRET|PRIVATE|undefined/);
+});
+
+test("call hint names the discard being answered and compares calls with pass", () => {
+  const table = makeProblem({ draw: null, lastEvent: { kind: "DISCARD", seat: 3, tile: "3m" } });
+  const pass = { type: "PASS", loss: 0 };
+  const hint = {
+    best: pass,
+    candidates: [
+      pass,
+      { type: "CHI", tile: "3m", consumed: ["2m", "4m"], loss: 0.12 },
+      { type: "PON", tile: "3m", red: false, loss: 0.2 },
+    ],
+  };
+
+  const prompt = buildHintPrompt(table, { kyoku: 1, honba: 0 }, hint);
+
+  assert.match(prompt, /울기·론·패스 중 하나로 답하기 전 국면/);
+  assert.match(prompt, /- 직전 타패: 상가\(서가\)의 3만\(3m\)/);
+  assert.match(prompt, /쯔모 없음\(상대 패에 대한 선택\)/);
+  assert.match(prompt, /AI 추천: 패스/);
+  assert.match(prompt, /\| 치 2만\(2m\)\+4만\(4m\) \| 0\.120 \|/);
+  assert.match(prompt, /\| 퐁 \| 0\.200 \|/);
+  assert.doesNotMatch(prompt, /울기 직후 타패|undefined/);
 });

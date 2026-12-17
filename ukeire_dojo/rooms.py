@@ -576,24 +576,24 @@ class RoomManager:
             self._bump(room)
             return self._snapshot(room, slot.seat)
 
-    def get_discard_hint(self, code: str, token: str | None, revision: int | None = None) -> dict:
+    def get_hint(self, code: str, token: str | None, revision: int | None = None) -> dict:
         room = self._get_room(code)
         with room.lock:
             slot = self._require_seat(room, token)
             if not room.hints_enabled:
-                raise RoomError(HTTPStatus.FORBIDDEN, "멀티플레이의 첫 경기에서는 타패 추천을 사용할 수 없습니다.")
+                raise RoomError(HTTPStatus.FORBIDDEN, "멀티플레이의 첫 경기에서는 AI 추천을 사용할 수 없습니다.")
             if room.status != "PLAYING" or room.pending is None or room.pending["phase"] != "DECISIONS":
-                raise RoomError(HTTPStatus.CONFLICT, "현재 타패 추천을 요청할 수 있는 상태가 아닙니다.")
+                raise RoomError(HTTPStatus.CONFLICT, "현재 AI 추천을 요청할 수 있는 상태가 아닙니다.")
             current_rev = room.pending["revision"]
             if revision is not None and revision != current_rev:
                 raise RoomError(HTTPStatus.CONFLICT, "이미 지나간 선택 시점입니다.")
             if slot.seat not in room.pending["pendingSeats"] or slot.seat in room.pending_submissions:
-                raise RoomError(HTTPStatus.CONFLICT, "지금은 내 타패 차례가 아닙니다.")
+                raise RoomError(HTTPStatus.CONFLICT, "지금은 내가 고를 차례가 아닙니다.")
             seat_view = self.client.call("seat_state", roomId=room.code, matchIndex=room.match_number, seat=slot.seat)
             decision = seat_view.get("decision")
-            if not decision or not any(a["type"] == "DAHAI" for a in decision.get("actions", ())):
-                raise RoomError(HTTPStatus.CONFLICT, "현재 타패를 고르는 차례가 아닙니다.")
-            return self.client.call("discard_hint", roomId=room.code, matchIndex=room.match_number, seat=slot.seat)
+            if not decision or len(decision.get("actions", ())) < 2:
+                raise RoomError(HTTPStatus.CONFLICT, "지금은 비교할 선택지가 없습니다.")
+            return self.client.call("decision_hint", roomId=room.code, matchIndex=room.match_number, seat=slot.seat)
 
     def submit_action(self, code: str, token: str | None, revision: int, action: int) -> dict:
         room = self._get_room(code)
@@ -836,7 +836,7 @@ class RoomManager:
                 and match_payload["phase"] == "DECISIONS"
                 and not submitted
                 and decision is not None
-                and any(a["type"] == "DAHAI" for a in decision.get("actions", ()))
+                and len(decision.get("actions", ())) >= 2
             )
             if submitted:
                 match_payload["decision"] = None

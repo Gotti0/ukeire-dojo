@@ -235,10 +235,10 @@ public final class LiveMatchHost {
         int seat = req.get("seat").getAsInt();
         yield aiChoice(matchOf(roomId, matchIndex), seat);
       }
-      case "discard_hint" -> {
+      case "decision_hint" -> {
         int matchIndex = optInt(req, "matchIndex", 1);
         int seat = req.get("seat").getAsInt();
-        yield discardHint(roomId, seat, matchIndex);
+        yield decisionHint(roomId, seat, matchIndex);
       }
       case "commit" -> {
         int matchIndex = optInt(req, "matchIndex", 1);
@@ -296,7 +296,7 @@ public final class LiveMatchHost {
     return out;
   }
 
-  private Map<String, Object> discardHint(String roomId, int seat, int matchIndex) {
+  private Map<String, Object> decisionHint(String roomId, int seat, int matchIndex) {
     EastMatch match = matchOf(roomId, matchIndex);
     if (match.phase() != EastMatch.Phase.DECISIONS) {
       throw new IllegalStateException("the match is not waiting for decisions");
@@ -306,62 +306,51 @@ public final class LiveMatchHost {
     if (slot == -1) {
       throw new IllegalStateException("seat " + seat + " has no pending decision");
     }
-    List<Integer> discardIndices = new ArrayList<>();
-    for (int i = 0; i < decisions.legalCount(slot); i++) {
-      if (Action.of(decisions.legal(slot, i)).type() == Action.Type.DAHAI) {
-        discardIndices.add(i);
-      }
-    }
-    if (discardIndices.isEmpty()) {
-      throw new IllegalStateException("no legal discard actions for seat " + seat);
-    }
-    float[] values = decisions.legalCount(slot) == 1
+    int count = decisions.legalCount(slot);
+    float[] values = count == 1
         ? new float[] {0.0f}
         : bot.evaluateValues(match.seatView(seat), decisions, slot);
     float best = Float.NEGATIVE_INFINITY;
-    for (int i : discardIndices) {
-      float v = values[i];
-      if (!Float.isFinite(v)) {
-        throw new IllegalStateException("non-finite policy value for discard candidate");
+    for (int i = 0; i < count; i++) {
+      if (!Float.isFinite(values[i])) {
+        throw new IllegalStateException("non-finite policy value for a legal action");
       }
-      if (v > best) best = v;
+      best = Math.max(best, values[i]);
     }
 
-    record CandidateScore(String tile, int code, boolean tsumogiri, float value) {}
-    Map<String, CandidateScore> merged = new LinkedHashMap<>();
-    for (int i : discardIndices) {
+    // 정책 값은 합법 행동 전체가 같은 효용 단위라 타패·리치·울기·패스를 한 표에서 비교한다.
+    // 같은 패의 쯔모기리·손패 타패는 화면에서 구별하지 않으므로 더 좋은 쪽 하나로 묶는다.
+    record Scored(int code, float value) {}
+    Map<String, Scored> merged = new LinkedHashMap<>();
+    for (int i = 0; i < count; i++) {
       int code = decisions.legal(slot, i);
       Action a = Action.of(code);
-      String tile = TileCode.of(a.tile(), a.selection().red());
-      float v = values[i];
-      CandidateScore prev = merged.get(tile);
-      if (prev == null || v > prev.value()) {
-        merged.put(tile, new CandidateScore(tile, code, a.selection().tsumogiri(), v));
+      String key = switch (a.type()) {
+        case DAHAI, RIICHI_DAHAI -> a.type().name() + ":" + TileCode.of(a.tile(), a.selection().red());
+        default -> "code:" + code;
+      };
+      Scored prev = merged.get(key);
+      if (prev == null || values[i] > prev.value()) {
+        merged.put(key, new Scored(code, values[i]));
       }
     }
 
     List<Map<String, Object>> candidates = new ArrayList<>(merged.size());
-    for (CandidateScore c : merged.values()) {
-      double loss = Math.max(0.0, (double) best - (double) c.value());
-      if (!Double.isFinite(loss)) {
-        throw new IllegalStateException("non-finite discard loss");
-      }
-      Map<String, Object> item = new LinkedHashMap<>();
-      item.put("tile", c.tile());
-      item.put("code", c.code());
-      item.put("tsumogiri", c.tsumogiri());
-      item.put("value", (double) c.value());
-      item.put("loss", loss);
+    for (Scored s : merged.values()) {
+      Map<String, Object> item = describeAction(s.code());
+      item.put("value", (double) s.value());
+      item.put("loss", Math.max(0.0, (double) best - (double) s.value()));
       candidates.add(item);
     }
     candidates.sort(
         Comparator.<Map<String, Object>>comparingDouble(m -> (Double) m.get("loss"))
-            .thenComparingInt(m -> TileCode.order((String) m.get("tile"))));
+            .thenComparingInt(m -> Action.Type.valueOf((String) m.get("type")).ordinal())
+            .thenComparingInt(m -> m.get("tile") instanceof String t ? TileCode.order(t) : -1));
 
     Map<String, Object> out = new LinkedHashMap<>();
     out.put("matchNumber", matchIndex);
     out.put("revision", match.revision());
-    out.put("bestTile", candidates.getFirst().get("tile"));
+    out.put("best", candidates.getFirst());
     out.put("candidates", candidates);
     return out;
   }
